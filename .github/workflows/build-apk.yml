@@ -50,6 +50,7 @@ jobs:
 
           [application]
           config/name="Lane Runner"
+          config/icon="res://icon.svg"
           run/main_scene="res://main.tscn"
           config/features=PackedStringArray("4.3")
 
@@ -75,24 +76,47 @@ jobs:
           script = ExtResource("1")
           EOF
 
+          cat > game/icon.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+          <rect width="512" height="512" fill="#1f7a4d"/>
+          <path d="M190 512 L232 180 H280 L322 512Z" fill="#c79a5b"/>
+          <circle cx="290" cy="130" r="48" fill="#ffd2a6"/>
+          <path d="M270 190 L230 300 L150 350 M230 300 L320 350 L300 440 M262 215 L180 230 M262 215 L350 260" stroke="#e63b2e" stroke-width="44" stroke-linecap="round" fill="none"/>
+          <circle cx="110" cy="130" r="50" fill="#ffcc00"/>
+          </svg>
+          EOF
+
           cat > game/main.gd <<'EOF'
           extends Node3D
 
           const LANE := 2.2
           var player: Node3D
+          var model: Node3D
+          var bubble: MeshInstance3D
+          var cam: Camera3D
           var label: Label
+          var limbs: Array = []
           var objects: Array = []
-          var stripes: Array = []
+          var scenery: Array = []
           var lane := 0
+          var safe := 0
+          var rows := 0
           var py := 0.0
           var vy := 0.0
           var slide := 0.0
           var speed := 14.0
-          var dist := 0.0
+          var points := 0.0
           var next_row := 0.0
+          var travelled := 0.0
+          var t := 0.0
           var coins := 0
           var best := 0
+          var magnet := 0.0
+          var double := 0.0
+          var shield := false
+          var safe_time := 0.0
           var dead := false
+          var dead_time := 0.0
           var start := Vector2.ZERO
           var swiped := false
 
@@ -103,141 +127,261 @@ jobs:
               var env := WorldEnvironment.new()
               env.environment = Environment.new()
               env.environment.background_mode = Environment.BG_COLOR
-              env.environment.background_color = Color(0.45, 0.7, 0.9)
+              env.environment.background_color = Color(0.5, 0.75, 0.95)
               env.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
               env.environment.ambient_light_color = Color(0.6, 0.6, 0.6)
               add_child(env)
               var sun := DirectionalLight3D.new()
               sun.rotation_degrees = Vector3(-50, 30, 0)
               add_child(sun)
-              var cam := Camera3D.new()
+              cam = Camera3D.new()
               cam.position = Vector3(0, 5, 7)
               cam.rotation_degrees = Vector3(-22, 0, 0)
               cam.fov = 70
               add_child(cam)
-              box(self, Vector3(7.4, 1, 120), Vector3(0, -0.5, -50), Color(0.45, 0.33, 0.22))
-              for side in [-4.0, 4.0]:
-                  box(self, Vector3(0.6, 1.2, 120), Vector3(side, 0.3, -50), Color(0.2, 0.45, 0.2))
+              box(self, Vector3(7.4, 1, 130), Vector3(0, -0.5, -55), Color(0.55, 0.42, 0.28))
+              box(self, Vector3(60, 1, 130), Vector3(0, -0.8, -55), Color(0.25, 0.5, 0.2))
               for i in 20:
-                  stripes.append(box(self, Vector3(7.4, 0.02, 0.25), Vector3(0, 0.01, -i * 5.0), Color(0.3, 0.22, 0.15)))
+                  scenery.append(box(self, Vector3(7.4, 0.02, 0.2), Vector3(0, 0.01, -i * 5.0), Color(0.4, 0.3, 0.2)))
+              for i in 20:
+                  var tree := Node3D.new()
+                  tree.position = Vector3((-1.0 if i % 2 == 0 else 1.0) * randf_range(5.0, 7.0), 0, -i * 5.0)
+                  add_child(tree)
+                  box(tree, Vector3(0.5, 2, 0.5), Vector3(0, 1, 0), Color(0.4, 0.25, 0.12))
+                  ball(tree, 1.3, Vector3(0, 2.8, 0), Color(0.1, randf_range(0.35, 0.55), 0.15))
+                  scenery.append(tree)
               player = Node3D.new()
               add_child(player)
-              box(player, Vector3(0.9, 1.1, 0.6), Vector3(0, 0.55, 0), Color(0.9, 0.3, 0.2))
-              box(player, Vector3(0.5, 0.5, 0.5), Vector3(0, 1.35, 0), Color(1.0, 0.8, 0.6))
+              model = Node3D.new()
+              player.add_child(model)
+              box(model, Vector3(0.7, 0.7, 0.4), Vector3(0, 1.05, 0), Color(0.85, 0.2, 0.15))
+              box(model, Vector3(0.5, 0.5, 0.2), Vector3(0, 1.1, 0.3), Color(0.2, 0.25, 0.6))
+              ball(model, 0.28, Vector3(0, 1.68, 0), Color(0.95, 0.75, 0.55))
+              ball(model, 0.29, Vector3(0, 1.76, 0.06), Color(0.15, 0.08, 0.05))
+              for x in [-0.2, 0.2]:
+                  limbs.append(limb(Vector3(x, 0.7, 0), 0.7, Color(0.15, 0.15, 0.25)))
+              for x in [-0.46, 0.46]:
+                  limbs.append(limb(Vector3(x, 1.35, 0), 0.6, Color(0.95, 0.75, 0.55)))
+              bubble = ball(player, 1.2, Vector3(0, 1, 0), Color(0.2, 0.9, 1.0, 0.3))
               var ui := CanvasLayer.new()
               add_child(ui)
               label = Label.new()
               label.position = Vector2(30, 60)
-              label.add_theme_font_size_override("font_size", 40)
+              label.add_theme_font_size_override("font_size", 38)
+              label.add_theme_constant_override("outline_size", 10)
+              label.add_theme_color_override("font_outline_color", Color.BLACK)
               ui.add_child(label)
 
-          func box(parent: Node, size: Vector3, pos: Vector3, color: Color) -> MeshInstance3D:
+          func shape(parent: Node, mesh: PrimitiveMesh, pos: Vector3, color: Color) -> MeshInstance3D:
               var m := MeshInstance3D.new()
-              var mesh := BoxMesh.new()
-              mesh.size = size
               var mat := StandardMaterial3D.new()
               mat.albedo_color = color
+              if color.a < 1.0:
+                  mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
               mesh.material = mat
               m.mesh = mesh
               m.position = pos
               parent.add_child(m)
               return m
 
+          func box(parent: Node, size: Vector3, pos: Vector3, color: Color) -> MeshInstance3D:
+              var mesh := BoxMesh.new()
+              mesh.size = size
+              return shape(parent, mesh, pos, color)
+
+          func ball(parent: Node, r: float, pos: Vector3, color: Color) -> MeshInstance3D:
+              var mesh := SphereMesh.new()
+              mesh.radius = r
+              mesh.height = r * 2.0
+              return shape(parent, mesh, pos, color)
+
+          func tube(parent: Node, r: float, length: float, pos: Vector3, color: Color) -> MeshInstance3D:
+              var mesh := CylinderMesh.new()
+              mesh.top_radius = r
+              mesh.bottom_radius = r
+              mesh.height = length
+              return shape(parent, mesh, pos, color)
+
+          func limb(pos: Vector3, length: float, color: Color) -> Node3D:
+              var pivot := Node3D.new()
+              pivot.position = pos
+              model.add_child(pivot)
+              box(pivot, Vector3(0.22, length, 0.22), Vector3(0, -length / 2.0, 0), color)
+              return pivot
+
           func add_object(kind: String, l: int, z: float):
-              var size := Vector3(1.6, 0.8, 0.6)
-              var y := 0.4
-              var color := Color(0.5, 0.25, 0.1)
-              if kind == "high":
-                  size = Vector3(1.8, 1.2, 0.6)
-                  y = 1.8
-                  color = Color(0.35, 0.35, 0.4)
-              elif kind == "wall":
-                  size = Vector3(1.7, 3.0, 0.8)
-                  y = 1.5
-                  color = Color(0.25, 0.25, 0.25)
-              elif kind == "coin":
-                  size = Vector3(0.6, 0.6, 0.15)
-                  y = 0.9
-                  color = Color(1.0, 0.85, 0.1)
-              var node := box(self, size, Vector3(l * LANE, y, z), color)
-              objects.append({"node": node, "kind": kind, "low": y - size.y / 2, "top": y + size.y / 2})
+              var n := Node3D.new()
+              n.position = Vector3(l * LANE, 0, z)
+              add_child(n)
+              var low := 0.0
+              var top := 2.6
+              var depth := 0.7
+              var wood := Color(0.45, 0.25, 0.1)
+              if kind == "log":
+                  tube(n, 0.4, 2.0, Vector3(0, 0.4, 0), wood).rotation_degrees.z = 90
+                  top = 0.8
+              elif kind == "branch":
+                  for x in [-1.0, 1.0]:
+                      box(n, Vector3(0.15, 2.4, 0.3), Vector3(x, 1.2, 0), wood)
+                  box(n, Vector3(2.0, 1.1, 0.5), Vector3(0, 1.75, 0), Color(0.15, 0.4, 0.12))
+                  low = 1.2
+              elif kind == "pit":
+                  box(n, Vector3(2.1, 0.04, 2.2), Vector3(0, 0.03, 0), Color(0.03, 0.02, 0.02))
+                  low = -1.0
+                  top = 0.15
+                  depth = 2.2
+              elif kind == "rock":
+                  ball(n, 1.0, Vector3(0, 0.8, 0), Color(0.4, 0.4, 0.42))
+                  depth = 1.4
+              elif kind == "cart":
+                  box(n, Vector3(1.8, 1.8, 4.0), Vector3(0, 1.3, 0), Color(0.6, 0.35, 0.15))
+                  for z2 in [-1.3, 1.3]:
+                      tube(n, 0.4, 2.0, Vector3(0, 0.4, z2), Color(0.1, 0.1, 0.1)).rotation_degrees.z = 90
+                  depth = 4.0
+              else:
+                  var color := Color(1.0, 0.8, 0.05)
+                  var text := ""
+                  if kind == "magnet":
+                      color = Color(0.7, 0.2, 0.9)
+                      text = "M"
+                  elif kind == "shield":
+                      color = Color(0.1, 0.7, 1.0)
+                      text = "S"
+                  elif kind == "double":
+                      color = Color(0.1, 0.8, 0.3)
+                      text = "X2"
+                  if text == "":
+                      tube(n, 0.35, 0.1, Vector3(0, 0.9, 0), color).rotation_degrees.x = 90
+                  else:
+                      ball(n, 0.5, Vector3(0, 1.0, 0), color)
+                      var sign3 := Label3D.new()
+                      sign3.text = text
+                      sign3.font_size = 128
+                      sign3.position = Vector3(0, 1.0, 0.6)
+                      n.add_child(sign3)
+                  low = 0.3
+                  top = 1.5
+              objects.append({"node": n, "kind": kind, "low": low, "top": top, "depth": depth})
 
           func spawn_row():
-              var lanes := [-1, 0, 1]
-              lanes.shuffle()
-              for i in randi_range(1, 2):
-                  add_object(["low", "high", "wall"].pick_random(), lanes[i], -70.0)
-              for i in 3:
-                  add_object("coin", lanes[2], -70.0 - i * 1.5)
+              rows += 1
+              safe = clampi(safe + randi_range(-1, 1), -1, 1)
+              var others: Array = [-1, 0, 1]
+              others.erase(safe)
+              others.shuffle()
+              var count := 1 if rows < 6 else randi_range(1, 2)
+              for i in count:
+                  add_object(["log", "branch", "pit", "rock", "cart"].pick_random(), others[i], -80.0)
+              if rows % 6 == 0:
+                  add_object(["magnet", "shield", "double"].pick_random(), safe, -80.0)
+              else:
+                  for i in 4:
+                      add_object("coin", safe, -77.0 - i * 1.6)
 
           func _process(delta: float):
               if dead:
+                  dead_time += delta
                   return
-              speed = min(speed + delta * 0.25, 32.0)
-              var step := speed * delta
-              dist += step
-              if dist >= next_row:
-                  next_row += 14.0
+              speed = minf(speed + delta * 0.25, 30.0)
+              var step: float = speed * delta
+              var mult: int = 2 if double > 0.0 else 1
+              travelled += step
+              points += step * mult
+              if travelled >= next_row:
+                  next_row += 13.0 + speed * 0.3
                   spawn_row()
+              magnet = maxf(magnet - delta, 0.0)
+              double = maxf(double - delta, 0.0)
+              slide = maxf(slide - delta, 0.0)
+              safe_time = maxf(safe_time - delta, 0.0)
               vy -= 28.0 * delta
-              py = max(py + vy * delta, 0.0)
+              py = maxf(py + vy * delta, 0.0)
               if py == 0.0:
                   vy = 0.0
-              slide = max(slide - delta, 0.0)
-              var height := 0.7 if slide > 0.0 else 1.6
-              player.position.x = lerp(player.position.x, lane * LANE, min(delta * 14.0, 1.0))
+              var height: float = 0.7 if slide > 0.0 else 1.8
+              player.position.x = lerpf(player.position.x, lane * LANE, minf(delta * 14.0, 1.0))
               player.position.y = py
-              player.scale.y = height / 1.6
-              for s in stripes:
+              cam.position.x = player.position.x * 0.5
+              bubble.visible = shield
+              t += delta * speed * 0.8
+              var swing: float = sin(t) * 0.9
+              var angles: Array = [swing, -swing, -swing, swing]
+              if py > 0.0:
+                  angles = [1.1, -0.4, 2.4, 2.4]
+              for i in 4:
+                  limbs[i].rotation.x = angles[i]
+              model.rotation.x = lerpf(model.rotation.x, 1.35 if slide > 0.0 else 0.0, minf(delta * 18.0, 1.0))
+              model.position.y = 0.3 if slide > 0.0 else absf(cos(t)) * 0.08
+              for s in scenery:
                   s.position.z += step
-                  if s.position.z > 8.0:
+                  if s.position.z > 10.0:
                       s.position.z -= 100.0
               for o in objects.duplicate():
-                  var n: MeshInstance3D = o.node
+                  var n: Node3D = o.node
+                  var kind: String = o.kind
+                  var item: bool = kind in ["coin", "magnet", "shield", "double"]
                   n.position.z += step
-                  if o.kind == "coin":
-                      n.rotate_y(delta * 4.0)
-                  var hit: bool = abs(n.position.z) < 0.6 + step / 2 and abs(n.position.x - player.position.x) < 1.0 and py < o.top and py + height > o.low
-                  if hit and o.kind != "coin":
-                      game_over()
-                  if (hit and o.kind == "coin") or n.position.z > 8.0:
+                  if item:
+                      n.rotation.y = sin(t * 0.4) * 0.8
+                  if kind == "coin" and magnet > 0.0 and n.position.z > -12.0:
+                      n.position = n.position.move_toward(Vector3(player.position.x, py, 0), delta * 45.0)
+                  var hit: bool = absf(n.position.z) < o.depth / 2.0 + 0.2 + step / 2.0 and absf(n.position.x - player.position.x) < 1.0 and py < o.top and py + height > o.low
+                  if hit and not item and safe_time <= 0.0:
+                      if shield:
+                          shield = false
+                          safe_time = 1.2
+                      else:
+                          game_over()
+                          return
+                  if (hit and item) or n.position.z > 10.0:
                       if hit:
-                          coins += 1
+                          if kind == "coin":
+                              coins += 1
+                              points += 10 * mult
+                          elif kind == "magnet":
+                              magnet = 8.0
+                          elif kind == "double":
+                              double = 10.0
+                          else:
+                              shield = true
                       objects.erase(o)
                       n.queue_free()
-              if not dead:
-                  label.text = "Score: %d\nCoins: %d\nBest: %d" % [score(), coins, best]
-
-          func score() -> int:
-              return int(dist) + coins * 10
+              var text := "Score: %d\nCoins: %d\nBest: %d" % [int(points), coins, best]
+              if magnet > 0.0:
+                  text += "\nMAGNET %d" % ceili(magnet)
+              if double > 0.0:
+                  text += "\nDOUBLE %d" % ceili(double)
+              if shield:
+                  text += "\nSHIELD"
+              label.text = text
 
           func game_over():
               dead = true
-              best = max(best, score())
+              best = maxi(best, int(points))
               var f := FileAccess.open("user://best.txt", FileAccess.WRITE)
               if f:
                   f.store_string(str(best))
-              label.text = "GAME OVER\nScore: %d\nBest: %d\nTap to restart" % [score(), best]
+              label.text = "GAME OVER\nScore: %d\nBest: %d\nTap to restart" % [int(points), best]
 
           func _input(event):
               if event is InputEventScreenTouch and event.pressed:
-                  if dead:
+                  if dead and dead_time > 0.6:
                       get_tree().reload_current_scene()
                   start = event.position
                   swiped = false
               elif event is InputEventScreenDrag and not swiped and not dead:
                   var d: Vector2 = event.position - start
-                  if d.length() < 60:
+                  if d.length() < 50:
                       return
                   swiped = true
-                  if abs(d.x) > abs(d.y):
-                      lane = clampi(lane + int(sign(d.x)), -1, 1)
+                  if absf(d.x) > absf(d.y):
+                      lane = clampi(lane + (1 if d.x > 0 else -1), -1, 1)
                   elif d.y < 0 and py == 0.0:
                       vy = 10.0
                       slide = 0.0
                   elif d.y > 0:
                       slide = 0.7
-                      vy = min(vy, -12.0)
+                      vy = minf(vy, -12.0)
           EOF
 
           cat > game/export_presets.cfg <<'EOF'
@@ -254,8 +398,8 @@ jobs:
           gradle_build/use_gradle_build=false
           architectures/armeabi-v7a=true
           architectures/arm64-v8a=true
-          version/code=1
-          version/name="1.0"
+          version/code=2
+          version/name="2.0"
           package/unique_name="com.aafiq.lanerunner"
           package/name="Lane Runner"
           package/signed=true
