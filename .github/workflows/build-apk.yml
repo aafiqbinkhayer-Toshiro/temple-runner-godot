@@ -101,7 +101,7 @@ jobs:
           		if event.pressed:
           			touch_start = event.position
           		else:
-          			var delta := event.position - touch_start
+          			var delta: Vector2 = event.position - touch_start
           			if abs(delta.x) > 40:
           				current_lane = max(0, current_lane - 1) if delta.x < 0 else min(2, current_lane + 1)
           			elif is_dead:
@@ -136,57 +136,15 @@ jobs:
 
           cat <<'EOF' > game/export_presets.cfg
           [preset.0]
+
           name="Android"
           platform="Android"
           runnable=true
+          dedicated_server=false
+          custom_features=""
           export_filter="all_resources"
-          architectures/arm64-v8a=true
-          architectures/armeabi-v7a=false
-          architectures/x86_64=false
-          architectures/x86=false
-          package/unique_name="com.example.templerunner"
-          package/name="Temple Dash"
-          EOF
-
-      - name: Cache Godot & Templates
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/godot-ci
-            ~/.local/share/godot/export_templates
-          key: godot-android-ci-4.3-v1
-
-      - name: Download Godot & Android Export Templates
-        env:
-          GODOT_VER: "4.3"
-          RELEASE_TAG: "4.3-stable"
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.cache/godot-ci ~/.local/share/godot/export_templates
-
-          if [ ! -x ~/.cache/godot-ci/godot ]; then
-            curl -fL "https://github.com/godotengine/godot/releases/download/${RELEASE_TAG}/Godot_v${GODOT_VER}-stable_linux.x86_64.zip" -o /tmp/godot.zip
-            unzip -q /tmp/godot.zip -d /tmp/godot_bin
-            BIN_PATH=$(find /tmp/godot_bin -type f -executable -name "Godot_v*" | head -n 1)
-            cp "$BIN_PATH" ~/.cache/godot-ci/godot
-            chmod +x ~/.cache/godot-ci/godot
-          fi
-
-          TPL_DIR="$HOME/.local/share/godot/export_templates/${GODOT_VER}.stable"
-          if [ ! -f "$TPL_DIR/android_debug.apk" ]; then
-            curl -fL "https://github.com/godotengine/godot/releases/download/${RELEASE_TAG}/Godot_v${GODOT_VER}-stable_export_templates.tpz" -o /tmp/tpl.tpz
-            unzip -q /tmp/tpl.tpz -d /tmp/tpl_extract
-            mkdir -p "$TPL_DIR"
-            mv /tmp/tpl_extract/templates/* "$TPL_DIR/"
-          fi
-
-      - name: Export APK
-        run: |
-          mkdir -p build
-          ~/.cache/godot-ci/godot --headless --path game --export-debug "Android" ../build/temple-runner-debug.apk
-
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: temple-runner-apk
-          path: build/temple-runner-debug.apk
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+          encryption_include_filters=""
+          encryption_exclude_
