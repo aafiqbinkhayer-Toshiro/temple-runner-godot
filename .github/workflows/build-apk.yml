@@ -170,7 +170,7 @@ jobs:
               for i in 3:
                   add_object("coin", lanes[2], -70.0 - i * 1.5)
 
-          func _process(delta):
+          func _process(delta: float):
               if dead:
                   return
               speed = min(speed + delta * 0.25, 32.0)
@@ -265,6 +265,8 @@ jobs:
       - name: Export APK
         run: |
           godot --headless --path game --import
+          godot --headless --path game --quit-after 120 2>&1 | tee run.log
+          if grep -q "SCRIPT ERROR" run.log; then exit 1; fi
           godot --headless --path game --export-debug Android "$PWD/out/LaneRunner.apk"
           test -s out/LaneRunner.apk
 
