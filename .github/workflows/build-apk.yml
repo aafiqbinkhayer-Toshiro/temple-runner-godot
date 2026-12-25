@@ -1,193 +1,274 @@
-name: One-Shot Temple Runner APK
+name: Build Lane Runner APK
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
+
+env:
+  GODOT: "4.3"
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Scaffold Godot 3D Runner Files
-        run: |
-          set -euo pipefail
-          mkdir -p game/scenes game/scripts
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          Path("game/project.godot").write_text(
-              'config_version=5\n\n'
-              '[application]\n'
-              'config/name="Temple Dash Starter"\n'
-              'run/main_scene="res://scenes/main.tscn"\n'
-              'config/features=PackedStringArray("4.3", "GL Compatibility")\n\n'
-              '[display]\n'
-              'window/handheld/orientation=1\n\n'
-              '[rendering]\n'
-              'renderer/rendering_method="gl_compatibility"\n'
-              'renderer/rendering_method.mobile="gl_compatibility"\n'
-          )
-
-          Path("game/scenes/main.tscn").write_text(
-              '[gd_scene load_steps=2 format=3]\n\n'
-              '[ext_resource type="Script" path="res://scripts/runner.gd" id="1_runner"]\n\n'
-              '[node name="Main" type="Node3D"]\n'
-              'script = ExtResource("1_runner")\n'
-          )
-
-          Path("game/scripts/runner.gd").write_text(
-              'extends Node3D\n\n'
-              'const LANES := [-2.5, 0.0, 2.5]\n'
-              'const TILE_LENGTH := 18.0\n'
-              'const TILE_COUNT := 6\n\n'
-              'var current_lane := 1\n'
-              'var speed := 14.0\n'
-              'var score := 0.0\n'
-              'var is_dead := false\n'
-              'var touch_start := Vector2.ZERO\n\n'
-              'var player: MeshInstance3D\n'
-              'var tiles: Array[Node3D] = []\n'
-              'var obstacles: Array[MeshInstance3D] = []\n'
-              'var rng := RandomNumberGenerator.new()\n\n'
-              'func _ready() -> void:\n'
-              '\trng.randomize()\n'
-              '\tvar light := DirectionalLight3D.new()\n'
-              '\tlight.rotation_degrees = Vector3(-45, 30, 0)\n'
-              '\tadd_child(light)\n\n'
-              '\tvar cam := Camera3D.new()\n'
-              '\tcam.position = Vector3(0, 5.2, 8.0)\n'
-              '\tcam.look_at(Vector3(0, 1.0, -8.0), Vector3.UP)\n'
-              '\tadd_child(cam)\n\n'
-              '\tplayer = MeshInstance3D.new()\n'
-              '\tvar box := BoxMesh.new()\n'
-              '\tbox.size = Vector3(1.1, 1.8, 1.1)\n'
-              '\tplayer.mesh = box\n'
-              '\tplayer.position = Vector3(LANES[current_lane], 0.9, 0.0)\n'
-              '\tadd_child(player)\n\n'
-              '\tfor i in range(TILE_COUNT):\n'
-              '\t\tvar tile := Node3D.new()\n'
-              '\t\tvar floor_mesh := MeshInstance3D.new()\n'
-              '\t\tvar fbox := BoxMesh.new()\n'
-              '\t\tfbox.size = Vector3(9.0, 0.5, TILE_LENGTH)\n'
-              '\t\tfloor_mesh.mesh = fbox\n'
-              '\t\tfloor_mesh.position = Vector3(0, -0.25, -i * TILE_LENGTH)\n'
-              '\t\ttile.add_child(floor_mesh)\n\n'
-              '\t\tvar obs := MeshInstance3D.new()\n'
-              '\t\tvar obox := BoxMesh.new()\n'
-              '\t\tobox.size = Vector3(1.8, 1.6, 1.4)\n'
-              '\t\tobs.mesh = obox\n'
-              '\t\tobs.visible = i >= 2\n'
-              '\t\tobs.position = Vector3(LANES[rng.randi_range(0, 2)], 0.8, -i * TILE_LENGTH - 4.0)\n'
-              '\t\ttile.add_child(obs)\n'
-              '\t\tobstacles.append(obs)\n\n'
-              '\t\tadd_child(tile)\n'
-              '\t\ttiles.append(tile)\n\n'
-              'func _unhandled_input(event: InputEvent) -> void:\n'
-              '\tif event is InputEventScreenTouch:\n'
-              '\t\tif event.pressed:\n'
-              '\t\t\ttouch_start = event.position\n'
-              '\t\telse:\n'
-              '\t\t\tvar delta: Vector2 = event.position - touch_start\n'
-              '\t\t\tif abs(delta.x) > 40:\n'
-              '\t\t\t\tcurrent_lane = max(0, current_lane - 1) if delta.x < 0 else min(2, current_lane + 1)\n'
-              '\t\t\telif is_dead:\n'
-              '\t\t\t\tis_dead = false\n'
-              '\t\t\t\tspeed = 14.0\n'
-              '\t\t\t\tscore = 0.0\n'
-              '\t\t\t\tcurrent_lane = 1\n\n'
-              'func _process(delta: float) -> void:\n'
-              '\tif is_dead:\n'
-              '\t\treturn\n'
-              '\tspeed = min(32.0, speed + delta * 0.35)\n'
-              '\tscore += delta * speed\n'
-              '\tplayer.position.x = lerp(player.position.x, LANES[current_lane], delta * 14.0)\n\n'
-              '\tfor i in range(tiles.size()):\n'
-              '\t\tvar tile := tiles[i]\n'
-              '\t\ttile.position.z += speed * delta\n'
-              '\t\tif tile.position.z > TILE_LENGTH:\n'
-              '\t\t\ttile.position.z -= TILE_COUNT * TILE_LENGTH\n'
-              '\t\t\tvar obs := obstacles[i]\n'
-              '\t\t\tobs.visible = true\n'
-              '\t\t\tobs.position.x = LANES[rng.randi_range(0, 2)]\n\n'
-              '\t\tvar obs := obstacles[i]\n'
-              '\t\tif obs.visible:\n'
-              '\t\t\tvar world_z := tile.position.z + obs.position.z\n'
-              '\t\t\tif abs(world_z) < 1.1 and abs(player.position.x - obs.position.x) < 1.1:\n'
-              '\t\t\t\tis_dead = true\n'
-              '\t\t\t\tbreak\n'
-          )
-
-          Path("game/export_presets.cfg").write_text(
-              '[preset.0]\n'
-              'name="Android"\n'
-              'platform="Android"\n'
-              'runnable=true\n'
-              'dedicated_server=false\n'
-              'custom_features=""\n'
-              'export_filter="all_resources"\n'
-              'include_filter=""\n'
-              'exclude_filter=""\n'
-              'export_path=""\n'
-              'encryption_include_filters=""\n'
-              'encryption_exclude_filters=""\n'
-              'encrypt_pck=false\n'
-              'encrypt_directory=false\n'
-              'script_export_mode=1\n\n'
-              '[preset.0.options]\n'
-              'custom_template/debug=""\n'
-              'custom_template/release=""\n'
-              'debug/export_console_wrapper_text=true\n'
-              'architectures/arm64-v8a=true\n'
-              'architectures/armeabi-v7a=false\n'
-              'architectures/x86_64=false\n'
-              'architectures/x86=false\n'
-              'package/unique_name="com.example.templedashstarter"\n'
-              'package/name="Temple Dash Starter"\n'
-              'gradle_build/use_gradle_build=false\n'
-          )
-          PY
-
-      - name: Cache Godot & Templates
-        uses: actions/cache@v4
+      - uses: actions/setup-java@v4
         with:
-          path: |
-            ~/.cache/godot-ci
-            ~/.local/share/godot/export_templates
-          key: godot-android-ci-4.3-v1
+          distribution: temurin
+          java-version: "17"
 
-      - name: Download Godot & Android Export Templates
-        env:
-          GODOT_VER: "4.3"
-          RELEASE_TAG: "4.3-stable"
+      - name: Install Godot and templates
         run: |
-          set -euo pipefail
-          mkdir -p ~/.cache/godot-ci ~/.local/share/godot/export_templates
+          BASE=https://github.com/godotengine/godot/releases/download/${GODOT}-stable
+          wget -q $BASE/Godot_v${GODOT}-stable_linux.x86_64.zip
+          wget -q $BASE/Godot_v${GODOT}-stable_export_templates.tpz
+          unzip -q Godot_v${GODOT}-stable_linux.x86_64.zip
+          sudo mv Godot_v${GODOT}-stable_linux.x86_64 /usr/local/bin/godot
+          T=$HOME/.local/share/godot/export_templates/${GODOT}.stable
+          mkdir -p $T
+          unzip -q Godot_v${GODOT}-stable_export_templates.tpz
+          mv templates/* $T/
 
-          if [ ! -x ~/.cache/godot-ci/godot ]; then
-            curl -fL "https://github.com/godotengine/godot/releases/download/${RELEASE_TAG}/Godot_v${GODOT_VER}-stable_linux.x86_64.zip" -o /tmp/godot.zip
-            unzip -q /tmp/godot.zip -d /tmp/godot_bin
-            BIN_PATH=$(find /tmp/godot_bin -type f -executable -name "Godot_v*" | head -n 1)
-            cp "$BIN_PATH" ~/.cache/godot-ci/godot
-            chmod +x ~/.cache/godot-ci/godot
-          fi
+      - name: Keystore and editor settings
+        run: |
+          keytool -genkeypair -keystore $HOME/debug.keystore -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug"
+          mkdir -p $HOME/.config/godot
+          cat > $HOME/.config/godot/editor_settings-4.3.tres <<EOF
+          [gd_resource type="EditorSettings" format=3]
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
 
-          TPL_DIR="$HOME/.local/share/godot/export_templates/${GODOT_VER}.stable"
-          if [ ! -f "$TPL_DIR/android_debug.apk" ]; then
-            curl -fL "https://github.com/godotengine/godot/releases/download/${RELEASE_TAG}/Godot_v${GODOT_VER}-stable_export_templates.tpz" -o /tmp/tpl.tpz
-            unzip -q /tmp/tpl.tpz -d /tmp/tpl_extract
-            mkdir -p "$TPL_DIR"
-            mv /tmp/tpl_extract/templates/* "$TPL_DIR/"
-          fi
+      - name: Generate game source
+        run: |
+          mkdir -p game out
+          cat > game/project.godot <<'EOF'
+          config_version=5
+
+          [application]
+          config/name="Lane Runner"
+          run/main_scene="res://main.tscn"
+          config/features=PackedStringArray("4.3")
+
+          [display]
+          window/size/viewport_width=720
+          window/size/viewport_height=1280
+          window/stretch/mode="canvas_items"
+          window/stretch/aspect="expand"
+          window/handheld/orientation=1
+
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          renderer/rendering_method.mobile="gl_compatibility"
+          textures/vram_compression/import_etc2_astc=true
+          EOF
+
+          cat > game/main.tscn <<'EOF'
+          [gd_scene load_steps=2 format=3]
+
+          [ext_resource type="Script" path="res://main.gd" id="1"]
+
+          [node name="Main" type="Node3D"]
+          script = ExtResource("1")
+          EOF
+
+          cat > game/main.gd <<'EOF'
+          extends Node3D
+
+          const LANE := 2.2
+          var player: Node3D
+          var label: Label
+          var objects: Array = []
+          var stripes: Array = []
+          var lane := 0
+          var py := 0.0
+          var vy := 0.0
+          var slide := 0.0
+          var speed := 14.0
+          var dist := 0.0
+          var next_row := 0.0
+          var coins := 0
+          var best := 0
+          var dead := false
+          var start := Vector2.ZERO
+          var swiped := false
+
+          func _ready():
+              randomize()
+              if FileAccess.file_exists("user://best.txt"):
+                  best = int(FileAccess.get_file_as_string("user://best.txt"))
+              var env := WorldEnvironment.new()
+              env.environment = Environment.new()
+              env.environment.background_mode = Environment.BG_COLOR
+              env.environment.background_color = Color(0.45, 0.7, 0.9)
+              env.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+              env.environment.ambient_light_color = Color(0.6, 0.6, 0.6)
+              add_child(env)
+              var sun := DirectionalLight3D.new()
+              sun.rotation_degrees = Vector3(-50, 30, 0)
+              add_child(sun)
+              var cam := Camera3D.new()
+              cam.position = Vector3(0, 5, 7)
+              cam.rotation_degrees = Vector3(-22, 0, 0)
+              cam.fov = 70
+              add_child(cam)
+              box(self, Vector3(7.4, 1, 120), Vector3(0, -0.5, -50), Color(0.45, 0.33, 0.22))
+              for side in [-4.0, 4.0]:
+                  box(self, Vector3(0.6, 1.2, 120), Vector3(side, 0.3, -50), Color(0.2, 0.45, 0.2))
+              for i in 20:
+                  stripes.append(box(self, Vector3(7.4, 0.02, 0.25), Vector3(0, 0.01, -i * 5.0), Color(0.3, 0.22, 0.15)))
+              player = Node3D.new()
+              add_child(player)
+              box(player, Vector3(0.9, 1.1, 0.6), Vector3(0, 0.55, 0), Color(0.9, 0.3, 0.2))
+              box(player, Vector3(0.5, 0.5, 0.5), Vector3(0, 1.35, 0), Color(1.0, 0.8, 0.6))
+              var ui := CanvasLayer.new()
+              add_child(ui)
+              label = Label.new()
+              label.position = Vector2(30, 60)
+              label.add_theme_font_size_override("font_size", 40)
+              ui.add_child(label)
+
+          func box(parent: Node, size: Vector3, pos: Vector3, color: Color) -> MeshInstance3D:
+              var m := MeshInstance3D.new()
+              var mesh := BoxMesh.new()
+              mesh.size = size
+              var mat := StandardMaterial3D.new()
+              mat.albedo_color = color
+              mesh.material = mat
+              m.mesh = mesh
+              m.position = pos
+              parent.add_child(m)
+              return m
+
+          func add_object(kind: String, l: int, z: float):
+              var size := Vector3(1.6, 0.8, 0.6)
+              var y := 0.4
+              var color := Color(0.5, 0.25, 0.1)
+              if kind == "high":
+                  size = Vector3(1.8, 1.2, 0.6)
+                  y = 1.8
+                  color = Color(0.35, 0.35, 0.4)
+              elif kind == "wall":
+                  size = Vector3(1.7, 3.0, 0.8)
+                  y = 1.5
+                  color = Color(0.25, 0.25, 0.25)
+              elif kind == "coin":
+                  size = Vector3(0.6, 0.6, 0.15)
+                  y = 0.9
+                  color = Color(1.0, 0.85, 0.1)
+              var node := box(self, size, Vector3(l * LANE, y, z), color)
+              objects.append({"node": node, "kind": kind, "low": y - size.y / 2, "top": y + size.y / 2})
+
+          func spawn_row():
+              var lanes := [-1, 0, 1]
+              lanes.shuffle()
+              for i in randi_range(1, 2):
+                  add_object(["low", "high", "wall"].pick_random(), lanes[i], -70.0)
+              for i in 3:
+                  add_object("coin", lanes[2], -70.0 - i * 1.5)
+
+          func _process(delta):
+              if dead:
+                  return
+              speed = min(speed + delta * 0.25, 32.0)
+              var step := speed * delta
+              dist += step
+              if dist >= next_row:
+                  next_row += 14.0
+                  spawn_row()
+              vy -= 28.0 * delta
+              py = max(py + vy * delta, 0.0)
+              if py == 0.0:
+                  vy = 0.0
+              slide = max(slide - delta, 0.0)
+              var height := 0.7 if slide > 0.0 else 1.6
+              player.position.x = lerp(player.position.x, lane * LANE, min(delta * 14.0, 1.0))
+              player.position.y = py
+              player.scale.y = height / 1.6
+              for s in stripes:
+                  s.position.z += step
+                  if s.position.z > 8.0:
+                      s.position.z -= 100.0
+              for o in objects.duplicate():
+                  var n: MeshInstance3D = o.node
+                  n.position.z += step
+                  if o.kind == "coin":
+                      n.rotate_y(delta * 4.0)
+                  var hit: bool = abs(n.position.z) < 0.6 + step / 2 and abs(n.position.x - player.position.x) < 1.0 and py < o.top and py + height > o.low
+                  if hit and o.kind != "coin":
+                      game_over()
+                  if (hit and o.kind == "coin") or n.position.z > 8.0:
+                      if hit:
+                          coins += 1
+                      objects.erase(o)
+                      n.queue_free()
+              if not dead:
+                  label.text = "Score: %d\nCoins: %d\nBest: %d" % [score(), coins, best]
+
+          func score() -> int:
+              return int(dist) + coins * 10
+
+          func game_over():
+              dead = true
+              best = max(best, score())
+              var f := FileAccess.open("user://best.txt", FileAccess.WRITE)
+              if f:
+                  f.store_string(str(best))
+              label.text = "GAME OVER\nScore: %d\nBest: %d\nTap to restart" % [score(), best]
+
+          func _input(event):
+              if event is InputEventScreenTouch and event.pressed:
+                  if dead:
+                      get_tree().reload_current_scene()
+                  start = event.position
+                  swiped = false
+              elif event is InputEventScreenDrag and not swiped and not dead:
+                  var d: Vector2 = event.position - start
+                  if d.length() < 60:
+                      return
+                  swiped = true
+                  if abs(d.x) > abs(d.y):
+                      lane = clampi(lane + int(sign(d.x)), -1, 1)
+                  elif d.y < 0 and py == 0.0:
+                      vy = 10.0
+                      slide = 0.0
+                  elif d.y > 0:
+                      slide = 0.7
+                      vy = min(vy, -12.0)
+          EOF
+
+          cat > game/export_presets.cfg <<'EOF'
+          [preset.0]
+          name="Android"
+          platform="Android"
+          runnable=true
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+
+          [preset.0.options]
+          gradle_build/use_gradle_build=false
+          architectures/armeabi-v7a=true
+          architectures/arm64-v8a=true
+          version/code=1
+          version/name="1.0"
+          package/unique_name="com.aafiq.lanerunner"
+          package/name="Lane Runner"
+          package/signed=true
+          screen/immersive_mode=true
+          EOF
 
       - name: Export APK
         run: |
-          mkdir -p build
-          ~/.cache/godot-ci/godot --headless --path game --export-debug "Android" ../build/temple-runner-debug.apk
+          godot --headless --path game --import
+          godot --headless --path game --export-debug Android "$PWD/out/LaneRunner.apk"
+          test -s out/LaneRunner.apk
 
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: temple-runner-apk
-          path: build/temple-runner-debug.apk
+          name: LaneRunner-APK
+          path: out/LaneRunner.apk
