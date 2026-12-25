@@ -1,4 +1,0 @@
-pkg install git -y
-git clone https://github.com/<your-username>/temple-runner-godot.git
-cd temple-runner-godot
-mkdir -p game/scenes game/scripts .github/workflows
