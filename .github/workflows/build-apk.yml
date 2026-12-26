@@ -1,4 +1,4 @@
-name: Build GOK GOK Runner APK
+name: Build GO GO Runner APK
 
 on:
   workflow_dispatch:
@@ -51,7 +51,7 @@ jobs:
           config_version=5
 
           [application]
-          config/name="GOK! GOK! Runner"
+          config/name="GO! GO! Runner"
           config/icon="res://icon.svg"
           run/main_scene="res://main.tscn"
           config/features=PackedStringArray("4.3")
@@ -62,11 +62,13 @@ jobs:
           window/stretch/mode="canvas_items"
           window/stretch/aspect="expand"
           window/handheld/orientation=1
+          window/vsync/vsync_mode=1
 
           [rendering]
           renderer/rendering_method="gl_compatibility"
           renderer/rendering_method.mobile="gl_compatibility"
           textures/vram_compression/import_etc2_astc=true
+          scaling_3d/scale=0.85
           EOF
 
           cat > game/main.tscn <<'EOF'
@@ -80,11 +82,16 @@ jobs:
 
           cat > game/icon.svg <<'EOF'
           <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-          <rect width="512" height="512" fill="#1f7a4d"/>
-          <path d="M190 512 L232 180 H280 L322 512Z" fill="#c79a5b"/>
-          <circle cx="290" cy="130" r="48" fill="#ffd2a6"/>
-          <path d="M270 190 L230 300 L150 350 M230 300 L320 350 L300 440 M262 215 L180 230 M262 215 L350 260" stroke="#e63b2e" stroke-width="44" stroke-linecap="round" fill="none"/>
-          <circle cx="110" cy="130" r="50" fill="#ffcc00"/>
+          <rect width="512" height="512" fill="#ff7a1a"/>
+          <circle cx="256" cy="200" r="170" fill="#ffc21a"/>
+          <path d="M150 512 L225 340 H287 L362 512Z" fill="#5a3a24"/>
+          <g fill="none" stroke="#fff" stroke-width="42" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M205 90 C170 60 90 70 90 150 C90 230 175 240 210 205 V160 H165"/>
+          <ellipse cx="320" cy="150" rx="60" ry="75"/>
+          <path d="M430 80 V165 M430 222 V224"/>
+          </g>
+          <circle cx="285" cy="280" r="32" fill="#1d2140"/>
+          <path d="M270 325 L235 390 L175 395 M235 390 L295 420 L275 480 M265 345 L200 335 M265 345 L340 375" fill="none" stroke="#1d2140" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           EOF
 
@@ -125,9 +132,18 @@ jobs:
           var next_power := 20
           var players: Array = []
           var voice := 0
-          var gok: AudioStream
           var crash: AudioStream
           var shake := 0.0
+          var cache := {}
+          var coin_player: AudioStreamPlayer
+          var sfx := {}
+          var blob: MeshInstance3D
+          var ground_mat: StandardMaterial3D
+          var land_mat: StandardMaterial3D
+          var leaf_mat: StandardMaterial3D
+          var sky: Environment
+          var biome := 0
+          var air := false
 
           func _ready():
               randomize()
@@ -143,18 +159,18 @@ jobs:
               env.environment.fog_light_color = Color(0.5, 0.75, 0.95)
               env.environment.fog_density = 0.012
               add_child(env)
+              sky = env.environment
+              Engine.max_fps = 0
               var sun := DirectionalLight3D.new()
               sun.rotation_degrees = Vector3(-50, 30, 0)
-              sun.shadow_enabled = true
-              sun.directional_shadow_max_distance = 45.0
               add_child(sun)
               cam = Camera3D.new()
               cam.position = Vector3(0, 5, 7)
               cam.rotation_degrees = Vector3(-22, 0, 0)
               cam.fov = 70
               add_child(cam)
-              box(self, Vector3(7.4, 1, 130), Vector3(0, -0.5, -55), Color(0.55, 0.42, 0.28))
-              box(self, Vector3(60, 1, 130), Vector3(0, -0.8, -55), Color(0.25, 0.5, 0.2))
+              ground_mat = box(self, Vector3(7.4, 1, 130), Vector3(0, -0.5, -55), Color(0.55, 0.42, 0.28)).mesh.material
+              land_mat = box(self, Vector3(60, 1, 130), Vector3(0, -0.8, -55), Color(0.25, 0.5, 0.2)).mesh.material
               for i in 20:
                   scenery.append(box(self, Vector3(7.4, 0.02, 0.2), Vector3(0, 0.01, -i * 5.0), Color(0.4, 0.3, 0.2)))
               for i in 20:
@@ -162,7 +178,7 @@ jobs:
                   tree.position = Vector3((-1.0 if i % 2 == 0 else 1.0) * randf_range(5.0, 7.0), 0, -i * 5.0)
                   add_child(tree)
                   box(tree, Vector3(0.5, 2, 0.5), Vector3(0, 1, 0), Color(0.4, 0.25, 0.12))
-                  ball(tree, 1.3, Vector3(0, 2.8, 0), Color(0.1, randf_range(0.35, 0.55), 0.15))
+                  leaf_mat = ball(tree, 1.3, Vector3(0, 2.8, 0), Color(0.1, 0.45, 0.15)).mesh.material
                   scenery.append(tree)
               player = Node3D.new()
               add_child(player)
@@ -189,11 +205,22 @@ jobs:
                   var a := AudioStreamPlayer.new()
                   add_child(a)
                   players.append(a)
-              gok = make_sound(0.15, false)
-              for e in ["wav", "ogg", "mp3"]:
-                  if ResourceLoader.exists("res://gok." + e):
-                      gok = load("res://gok." + e)
-              crash = make_sound(0.5, true)
+              coin_player = AudioStreamPlayer.new()
+              add_child(coin_player)
+              for n in ["coin", "gameover", "power"]:
+                  sfx[n] = load("res://" + n + ".mp3") if ResourceLoader.exists("res://" + n + ".mp3") else make_noise(0.2, 0.3, 0.3, 0)
+              coin_player.stream = sfx["coin"]
+              sfx["jump"] = make_noise(0.3, 0.05, 0.35, 0)
+              sfx["slide"] = make_noise(0.6, 0.12, 0.08, 0)
+              sfx["dash"] = make_noise(0.18, 0.2, 0.5, 0)
+              sfx["land"] = make_noise(0.15, 0.04, 0.02, 0)
+              crash = make_noise(0.5, 0.3, 0.05, 0)
+              var wind := AudioStreamPlayer.new()
+              wind.stream = make_noise(8.0, 0.02, 0.05, 1)
+              wind.volume_db = -8.0
+              add_child(wind)
+              wind.play()
+              blob = tube(self, 0.55, 0.02, Vector3(0, 0.03, 0), Color(0, 0, 0, 0.35))
               var ui := CanvasLayer.new()
               add_child(ui)
               label = Label.new()
@@ -203,24 +230,32 @@ jobs:
               label.add_theme_color_override("font_outline_color", Color.BLACK)
               ui.add_child(label)
 
-          func make_sound(length: float, noise: bool) -> AudioStreamWAV:
-              var rate := 22050
+          # smoothing goes from f0 to f1: low = deep, high = airy
+          func make_noise(length: float, f0: float, f1: float, ambient: int) -> AudioStreamWAV:
+              var rate := 11025
               var total := int(rate * length)
               var data := PackedByteArray()
               data.resize(total * 2)
-              var phase := 0.0
+              var low := 0.0
               for i in total:
                   var k: float = float(i) / total
-                  phase += TAU * lerpf(520.0, 170.0, sqrt(k)) / rate
-                  var v: float = sin(phase) + 0.5 * sin(phase * 2.0) + 0.35 * sin(phase * 3.0)
-                  if noise:
-                      v = randf_range(-1.6, 1.6) * (1.0 - k)
-                  var env_amp: float = minf(k * 25.0, 1.0) * (1.0 - k)
-                  data.encode_s16(i * 2, int(clampf(v * env_amp * 0.7, -1.0, 1.0) * 32000))
+                  low += (randf_range(-1.0, 1.0) - low) * lerpf(f0, f1, k)
+                  var v: float = low * sin(PI * k) * 1.4
+                  if ambient == 1:
+                      var secs: float = float(i) / rate
+                      var edge: float = minf(minf(k, 1.0 - k) * 20.0, 1.0)
+                      v = low * (0.9 + 0.5 * sin(TAU * k * 2.0)) * edge
+                      var chirp: float = fmod(secs, 2.7)
+                      if chirp < 0.45 and fmod(chirp, 0.15) < 0.09:
+                          v += sin(TAU * (2600.0 * secs + 500.0 * fmod(chirp, 0.15) * 8.0)) * 0.07 * sin(PI * fmod(chirp, 0.15) / 0.09)
+                  data.encode_s16(i * 2, int(clampf(v, -1.0, 1.0) * 30000))
               var w := AudioStreamWAV.new()
               w.format = AudioStreamWAV.FORMAT_16_BITS
               w.mix_rate = rate
               w.data = data
+              if ambient == 1:
+                  w.loop_mode = AudioStreamWAV.LOOP_FORWARD
+                  w.loop_end = total
               return w
 
           func play(stream: AudioStream, pitch: float):
@@ -254,7 +289,10 @@ jobs:
               if color.a < 1.0:
                   mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
               mesh.material = mat
-              m.mesh = mesh
+              var key := var_to_str([mesh.get_class(), mesh.get_aabb().size, color])
+              if not cache.has(key):
+                  cache[key] = mesh
+              m.mesh = cache[key]
               m.position = pos
               parent.add_child(m)
               return m
@@ -300,6 +338,23 @@ jobs:
                       box(n, Vector3(0.15, 2.4, 0.3), Vector3(x, 1.2, 0), wood)
                   box(n, Vector3(2.0, 1.1, 0.5), Vector3(0, 1.75, 0), Color(0.15, 0.4, 0.12))
                   low = 1.2
+              elif kind == "spikes":
+                  for x in [-0.7, -0.23, 0.23, 0.7]:
+                      var cone := CylinderMesh.new()
+                      cone.top_radius = 0.0
+                      cone.bottom_radius = 0.22
+                      cone.height = 0.7
+                      shape(n, cone, Vector3(x, 0.35, 0), Color(0.75, 0.75, 0.8))
+                  top = 0.7
+              elif kind == "fire":
+                  for x in [-0.6, 0.0, 0.6]:
+                      ball(n, 0.38, Vector3(x, 0.35, 0), Color(1.0, 0.45, 0.0))
+                      ball(n, 0.18, Vector3(x, 0.75, 0), Color(1.0, 0.85, 0.1))
+                  top = 0.8
+              elif kind == "axe":
+                  box(n, Vector3(0.12, 2.0, 0.12), Vector3(0, 2.2, 0), wood)
+                  box(n, Vector3(1.4, 0.9, 0.2), Vector3(0, 1.2, 0), Color(0.7, 0.72, 0.78))
+                  low = 0.75
               elif kind == "pit":
                   box(n, Vector3(2.1, 0.04, 2.2), Vector3(0, 0.03, 0), Color(0.03, 0.02, 0.02))
                   low = -1.0
@@ -349,12 +404,12 @@ jobs:
               others.shuffle()
               var count := 2 if randf() < minf(0.2 + elapsed / 80.0, 0.95) else 1
               for i in count:
-                  add_object(["log", "branch", "pit", "rock", "cart"].pick_random(), others[i], -80.0)
+                  add_object(["log", "branch", "pit", "rock", "cart", "spikes", "fire", "axe"].pick_random(), others[i], -80.0)
               if rows >= next_power:
                   next_power = rows + randi_range(25, 40)
                   add_object(["magnet", "shield", "double"].pick_random(), safe, -80.0)
-              elif elapsed > 40.0 and randf() < minf((elapsed - 40.0) / 150.0, 0.5):
-                  add_object(["log", "branch", "pit"].pick_random(), safe, -80.0)
+              elif elapsed > 20.0 and randf() < minf((elapsed - 20.0) / 120.0, 0.6):
+                  add_object(["log", "branch", "pit", "spikes", "fire"].pick_random(), safe, -80.0)
               else:
                   for i in 4:
                       add_object("coin", safe, -77.0 - i * 1.6)
@@ -373,7 +428,7 @@ jobs:
               travelled += step
               points += step * mult
               if travelled >= next_row:
-                  next_row += speed * maxf(1.15 - elapsed * 0.004, 0.75)
+                  next_row += speed * maxf(1.1 - elapsed * 0.004, 0.75) * randf_range(1.0, 1.25)
                   spawn_row()
               magnet = maxf(magnet - delta, 0.0)
               double = maxf(double - delta, 0.0)
@@ -389,6 +444,19 @@ jobs:
               cam.position.x = player.position.x * 0.5
               model.rotation.z = lerpf(model.rotation.z, (player.position.x - lane * LANE) * 0.18, minf(delta * 12.0, 1.0))
               bubble.visible = shield
+              blob.position.x = player.position.x
+              if air and py == 0.0:
+                  play(sfx["land"], 1.0)
+              air = py > 0.0
+              var now: int = int(elapsed / 30.0) % 4
+              if now != biome:
+                  biome = now
+                  var skies: Array = [Color(0.5, 0.75, 0.95), Color(0.95, 0.65, 0.4), Color(0.8, 0.85, 0.9), Color(0.05, 0.07, 0.18)]
+                  sky.background_color = skies[biome]
+                  sky.fog_light_color = skies[biome]
+                  ground_mat.albedo_color = [Color(0.55, 0.42, 0.28), Color(0.7, 0.45, 0.25), Color(0.7, 0.75, 0.8), Color(0.25, 0.22, 0.3)][biome]
+                  land_mat.albedo_color = [Color(0.25, 0.5, 0.2), Color(0.85, 0.7, 0.4), Color(0.95, 0.96, 1.0), Color(0.08, 0.15, 0.12)][biome]
+                  leaf_mat.albedo_color = [Color(0.1, 0.45, 0.15), Color(0.6, 0.4, 0.1), Color(0.85, 0.9, 0.95), Color(0.05, 0.2, 0.2)][biome]
               t += delta * speed * 0.8
               var swing: float = sin(t) * 0.9
               var angles: Array = [swing, -swing, -swing, swing]
@@ -402,7 +470,8 @@ jobs:
                   s.position.z += step
                   if s.position.z > 10.0:
                       s.position.z -= 100.0
-              for o in objects.duplicate():
+              for idx in range(objects.size() - 1, -1, -1):
+                  var o: Dictionary = objects[idx]
                   var n: Node3D = o.node
                   var kind: String = o.kind
                   var item: bool = kind in ["coin", "magnet", "shield", "double"]
@@ -425,7 +494,7 @@ jobs:
                           if kind == "coin":
                               coins += 1
                               points += 10 * mult
-                              play(gok, randf_range(0.95, 1.15))
+                              coin_player.play()
                           elif kind == "magnet":
                               magnet = 6.0
                           elif kind == "double":
@@ -433,9 +502,8 @@ jobs:
                           else:
                               shield = true
                           if kind != "coin":
-                              play(gok, 0.8)
-                              get_tree().create_timer(0.18).timeout.connect(play.bind(gok, 0.7))
-                      objects.erase(o)
+                              play(sfx["power"], 1.0)
+                      objects.remove_at(idx)
                       n.queue_free()
               var text := "Score: %d\nCoins: %d\nBest: %d\nLevel: %d" % [int(points), coins, best, 1 + int(elapsed / 20.0)]
               if magnet > 0.0:
@@ -450,7 +518,9 @@ jobs:
               dead = true
               shake = 0.6
               play(crash, 1.0)
-              play(gok, 0.55)
+              play(sfx["gameover"], 1.0)
+              coin_player.stop()
+              blob.visible = false
               ragdoll()
               best = maxi(best, int(points))
               var f := FileAccess.open("user://best.txt", FileAccess.WRITE)
@@ -471,11 +541,14 @@ jobs:
                   swiped = true
                   if absf(d.x) > absf(d.y):
                       lane = clampi(lane + (1 if d.x > 0 else -1), -1, 1)
+                      play(sfx["dash"], randf_range(0.9, 1.1))
                   elif d.y < 0 and py == 0.0:
                       vy = 10.0
+                      play(sfx["jump"], 1.0)
                       slide = 0.0
                   elif d.y > 0:
                       slide = 0.7
+                      play(sfx["slide"], 1.0)
                       vy = minf(vy, -12.0)
           EOF
 
@@ -493,29 +566,32 @@ jobs:
           gradle_build/use_gradle_build=false
           architectures/armeabi-v7a=true
           architectures/arm64-v8a=true
-          version/code=3
-          version/name="3.0"
+          version/code=5
+          version/name="5.0"
           package/unique_name="com.aafiq.lanerunner"
-          package/name="GOK! GOK! Runner"
+          package/name="GO! GO! Runner"
           package/signed=true
           screen/immersive_mode=true
           EOF
 
-      - name: Add custom GOK sound if present
+      - name: Add sound files
         run: |
-          for e in wav ogg mp3; do
-            if [ -f "gok.$e" ]; then cp "gok.$e" game/; fi
+          for f in coin gameover power; do
+            if [ ! -f "$f.mp3" ]; then echo "::error::$f.mp3 not found in repo root"; exit 1; fi
           done
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update -q; sudo apt-get install -y -q ffmpeg; fi
+          ffmpeg -y -loglevel error -i coin.mp3 -t 2 -b:a 128k game/coin.mp3
+          cp gameover.mp3 power.mp3 game/
 
       - name: Export APK
         run: |
           godot --headless --path game --import
           godot --headless --path game --quit-after 120 2>&1 | tee run.log
           if grep -q "SCRIPT ERROR" run.log; then exit 1; fi
-          godot --headless --path game --export-debug Android "$PWD/out/GOKGOKRunner.apk"
-          test -s out/GOKGOKRunner.apk
+          godot --headless --path game --export-debug Android "$PWD/out/GOGORunner.apk"
+          test -s out/GOGORunner.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: GOKGOKRunner-APK
-          path: out/GOKGOKRunner.apk
+          name: GOGORunner-APK
+          path: out/GOGORunner.apk
