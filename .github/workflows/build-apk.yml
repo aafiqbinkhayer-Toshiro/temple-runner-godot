@@ -72,7 +72,6 @@ jobs:
           renderer/rendering_method.mobile="gl_compatibility"
           textures/vram_compression/import_etc2_astc=true
           scaling_3d/scale=0.75
-          shading/overrides/force_vertex_shading=true
           anti_aliasing/quality/msaa_3d=0
           EOF
 
@@ -139,6 +138,12 @@ jobs:
           var voice := 0
           var crash: AudioStream
           var shake := 0.0
+          static var skip_menu := false
+          var save := ConfigFile.new()
+          var gfx := 1
+          var menu_open := false
+          var panel: VBoxContainer
+          var banked := false
           var cache := {}
           var pool := {}
           var squash := 0.0
@@ -154,6 +159,14 @@ jobs:
 
           func _ready():
               randomize()
+              save.load("user://save.cfg")
+              gfx = save.get_value("s", "gfx", 1)
+              for bus in ["SFX", "Music"]:
+                  if AudioServer.get_bus_index(bus) < 0:
+                      AudioServer.add_bus()
+                      AudioServer.set_bus_name(AudioServer.bus_count - 1, bus)
+              get_viewport().scaling_3d_scale = [0.6, 0.75, 1.0][gfx]
+              get_viewport().msaa_3d = Viewport.MSAA_2X if gfx == 2 else Viewport.MSAA_DISABLED
               if FileAccess.file_exists("user://best.txt"):
                   best = int(FileAccess.get_file_as_string("user://best.txt"))
               var env := WorldEnvironment.new()
@@ -170,6 +183,9 @@ jobs:
               Engine.max_fps = 0
               var sun := DirectionalLight3D.new()
               sun.rotation_degrees = Vector3(-50, 30, 0)
+              sun.light_color = Color(1.0, 0.94, 0.82)
+              sun.shadow_enabled = gfx == 2
+              sun.directional_shadow_max_distance = 30.0
               add_child(sun)
               cam = Camera3D.new()
               cam.position = Vector3(0, 5, 7)
@@ -211,9 +227,11 @@ jobs:
               for i in 6:
                   var a := AudioStreamPlayer.new()
                   add_child(a)
+                  a.bus = "SFX"
                   players.append(a)
               coin_player = AudioStreamPlayer.new()
               add_child(coin_player)
+              coin_player.bus = "SFX"
               for n in ["coin", "gameover", "power"]:
                   sfx[n] = load("res://" + n + ".mp3") if ResourceLoader.exists("res://" + n + ".mp3") else make_noise(0.2, 0.3, 0.3, 0)
               coin_player.stream = sfx["coin"]
@@ -226,6 +244,7 @@ jobs:
               wind.stream = make_noise(8.0, 0.02, 0.05, 1)
               wind.volume_db = -8.0
               add_child(wind)
+              wind.bus = "Music"
               wind.play()
               blob = tube(self, 0.55, 0.02, Vector3(0, 0.03, 0), Color(0, 0, 0, 0.35))
               var ui := CanvasLayer.new()
@@ -236,6 +255,33 @@ jobs:
               label.add_theme_constant_override("outline_size", 10)
               label.add_theme_color_override("font_outline_color", Color.BLACK)
               ui.add_child(label)
+              if gfx > 0:
+                  for i in 8:
+                      var hill := CylinderMesh.new()
+                      hill.top_radius = 0.0
+                      hill.bottom_radius = randf_range(8.0, 13.0)
+                      hill.height = randf_range(8.0, 16.0)
+                      hill.radial_segments = 7
+                      hill.rings = 1
+                      shape(self, hill, Vector3((-1 if i % 2 == 0 else 1) * randf_range(16.0, 30.0), hill.height / 2.0 - 1.0, -30.0 - i * 8.0), Color(0.3, 0.38, 0.45))
+              var pause := Button.new()
+              pause.text = " II "
+              pause.add_theme_font_size_override("font_size", 44)
+              pause.position = Vector2(600, 60)
+              pause.pressed.connect(pause_game)
+              ui.add_child(pause)
+              var center := CenterContainer.new()
+              center.set_anchors_preset(Control.PRESET_FULL_RECT)
+              center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+              ui.add_child(center)
+              panel = VBoxContainer.new()
+              panel.add_theme_constant_override("separation", 18)
+              center.add_child(panel)
+              apply_sound()
+              if skip_menu:
+                  skip_menu = false
+              else:
+                  show_menu("main")
 
           # smoothing goes from f0 to f1: low = deep, high = airy
           func make_noise(length: float, f0: float, f1: float, ambient: int) -> AudioStreamWAV:
@@ -273,6 +319,103 @@ jobs:
               a.volume_db = volume
               a.play()
 
+          func get_opt(key: String, def: int) -> int:
+              return save.get_value("s", key, def)
+
+          func set_opt(key: String, value: int):
+              save.set_value("s", key, value)
+              save.save("user://save.cfg")
+
+          func apply_sound():
+              AudioServer.set_bus_mute(AudioServer.get_bus_index("SFX"), get_opt("sfx", 1) == 0)
+              AudioServer.set_bus_mute(AudioServer.get_bus_index("Music"), get_opt("music", 1) == 0)
+
+          func bank():
+              if not banked:
+                  banked = true
+                  set_opt("wallet", get_opt("wallet", 0) + coins)
+
+          func menu_button(text: String, action: Callable):
+              var b := Button.new()
+              b.text = text
+              b.custom_minimum_size = Vector2(520, 90)
+              b.add_theme_font_size_override("font_size", 36)
+              b.pressed.connect(action, CONNECT_DEFERRED)
+              panel.add_child(b)
+
+          func restart(skip: bool):
+              skip_menu = skip
+              get_tree().reload_current_scene()
+
+          func toggle(key: String):
+              set_opt(key, 1 - get_opt(key, 1))
+              apply_sound()
+              show_menu("settings")
+
+          func buy(key: String):
+              var level := get_opt(key, 0)
+              var price: int = [100, 250, 500, 900, 1500, 0][level]
+              if level < 5 and get_opt("wallet", 0) >= price:
+                  set_opt("wallet", get_opt("wallet", 0) - price)
+                  set_opt(key, level + 1)
+              show_menu("shop")
+
+          func show_menu(page: String):
+              menu_open = true
+              for child in panel.get_children():
+                  child.queue_free()
+              var title := Label.new()
+              title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+              title.add_theme_font_size_override("font_size", 56)
+              title.add_theme_constant_override("outline_size", 14)
+              title.add_theme_color_override("font_outline_color", Color.BLACK)
+              panel.add_child(title)
+              if page == "main":
+                  title.text = "GO! GO! Runner\nBest %d   Bank %d" % [best, get_opt("wallet", 0)]
+                  menu_button("PLAY", resume)
+                  menu_button("SHOP", show_menu.bind("shop"))
+                  menu_button("SETTINGS", show_menu.bind("settings"))
+                  menu_button("EXIT", func(): get_tree().quit())
+              elif page == "pause":
+                  title.text = "PAUSED"
+                  menu_button("RESUME", resume)
+                  menu_button("RESTART", quit_run.bind(true))
+                  menu_button("MAIN MENU", quit_run.bind(false))
+              elif page == "over":
+                  title.text = "GAME OVER\nScore %d\nBest %d" % [int(points), best]
+                  menu_button("RUN AGAIN", restart.bind(true))
+                  menu_button("MAIN MENU", restart.bind(false))
+              elif page == "shop":
+                  title.text = "SHOP\nCoins %d" % get_opt("wallet", 0)
+                  for key in ["magnet", "shield", "double"]:
+                      var level := get_opt(key, 0)
+                      var cost := "MAX" if level >= 5 else str([100, 250, 500, 900, 1500][level])
+                      menu_button("%s Lv%d  [%s]" % [key.to_upper(), level, cost], buy.bind(key))
+                  menu_button("BACK", show_menu.bind("main"))
+              else:
+                  title.text = "SETTINGS"
+                  menu_button("GRAPHICS: " + ["LOW", "MEDIUM", "HIGH"][gfx], next_gfx)
+                  menu_button("SFX: " + ["OFF", "ON"][get_opt("sfx", 1)], toggle.bind("sfx"))
+                  menu_button("AMBIENT: " + ["OFF", "ON"][get_opt("music", 1)], toggle.bind("music"))
+                  menu_button("BACK", show_menu.bind("main"))
+              panel.show()
+
+          func resume():
+              menu_open = false
+              panel.hide()
+
+          func pause_game():
+              if not dead:
+                  show_menu("pause")
+
+          func quit_run(skip: bool):
+              bank()
+              restart(skip)
+
+          func next_gfx():
+              set_opt("gfx", (gfx + 1) % 3)
+              restart(false)
+
           func fade(mat: StandardMaterial3D, to: Color, weight: float):
               mat.albedo_color = mat.albedo_color.lerp(to, weight)
 
@@ -300,7 +443,7 @@ jobs:
               var m := MeshInstance3D.new()
               var mat := StandardMaterial3D.new()
               mat.albedo_color = color
-              mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_VERTEX
+              mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL if gfx == 2 else BaseMaterial3D.SHADING_MODE_PER_VERTEX
               mat.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
               if color.a < 1.0:
                   mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -448,6 +591,10 @@ jobs:
                   shake = maxf(shake - delta, 0.0)
                   cam.h_offset = randf_range(-shake, shake) * 0.5
                   cam.v_offset = randf_range(-shake, shake) * 0.5
+                  if dead_time > 1.0 and not menu_open:
+                      show_menu("over")
+                  return
+              if menu_open:
                   return
               elapsed += delta
               speed = minf(14.0 + elapsed * 0.3, 40.0)
@@ -515,7 +662,7 @@ jobs:
                   if hit and not item and safe_time <= 0.0:
                       if shield:
                           shield = false
-                          safe_time = 1.2
+                          safe_time = 1.2 + 0.6 * get_opt("shield", 0)
                           play(crash, 1.6)
                       else:
                           game_over()
@@ -527,9 +674,9 @@ jobs:
                               points += 10 * mult
                               coin_player.play()
                           elif kind == "magnet":
-                              magnet = 6.0
+                              magnet = 6.0 + 2.0 * get_opt("magnet", 0)
                           elif kind == "double":
-                              double = 8.0
+                              double = 8.0 + 2.0 * get_opt("double", 0)
                           else:
                               shield = true
                           if kind != "coin":
@@ -550,6 +697,7 @@ jobs:
 
           func game_over():
               dead = true
+              bank()
               shake = 0.6
               play(crash, 1.0)
               play(sfx["gameover"], 1.0)
@@ -560,12 +708,12 @@ jobs:
               var f := FileAccess.open("user://best.txt", FileAccess.WRITE)
               if f:
                   f.store_string(str(best))
-              label.text = "GAME OVER\nScore: %d\nBest: %d\nTap to restart" % [int(points), best]
+              label.text = "GAME OVER\nScore: %d\nBest: %d" % [int(points), best]
 
           func _input(event):
+              if menu_open or dead:
+                  return
               if event is InputEventScreenTouch and event.pressed:
-                  if dead and dead_time > 0.6:
-                      get_tree().reload_current_scene()
                   start = event.position
                   swiped = false
               elif event is InputEventScreenDrag and not swiped and not dead:
@@ -600,8 +748,8 @@ jobs:
           gradle_build/use_gradle_build=false
           architectures/armeabi-v7a=false
           architectures/arm64-v8a=true
-          version/code=8
-          version/name="8.0"
+          version/code=9
+          version/name="9.0"
           package/unique_name="com.aafiq.lanerunner"
           package/name="GO! GO! Runner"
           package/signed=true
