@@ -1,0 +1,445 @@
+name: Build GO GO Runner (raylib)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assets and source
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ffmpeg librsvg2-bin fonts-dejavu-core
+          git clone -q --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git
+          mkdir -p app/assets app/res/drawable-nodpi out
+          for f in coin gameover power; do
+            test -f $f.mp3 || { echo "::error::$f.mp3 missing"; exit 1; }
+            L=""; [ $f = coin ] && L="-t 2"
+            ffmpeg -y -loglevel error -i $f.mp3 $L -vn -ac 1 -ar 32000 -b:a 48k app/assets/$f.mp3
+          done
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf app/assets/hud.ttf
+
+          cat > sfx.py <<'EOF'
+          import wave, struct, random, math
+          def noise(name, secs, smooth, vol):
+              rate, low, out = 11025, 0.0, []
+              n = int(rate * secs)
+              for i in range(n):
+                  k = i / n
+                  low += (random.uniform(-1, 1) - low) * smooth
+                  v = low * (min(1, k*20, (1-k)*20) if secs > 2 else math.sin(math.pi * k))
+                  t = (i / rate) % 2.7
+                  if secs > 2 and t < 0.45 and t % 0.15 < 0.09:
+                      v += math.sin(math.tau * (2600 + 2000 * (t % 0.15)) * t) * 0.05
+                  out.append(int(max(-1, min(1, v * vol)) * 30000))
+              w = wave.open('app/assets/%s.wav' % name, 'wb')
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+              w.writeframes(struct.pack('<%dh' % n, *out))
+          noise('jump', 0.3, 0.2, 0.5)
+          noise('slide', 0.5, 0.1, 0.5)
+          noise('dash', 0.18, 0.35, 0.4)
+          noise('wind', 8.0, 0.03, 0.8)
+          EOF
+          python3 sfx.py
+
+          cat > icon.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">
+          <rect width="192" height="192" rx="36" fill="#ff7a1a"/>
+          <path d="M55 192 L82 120 H110 L137 192Z" fill="#5a3a24"/>
+          <g fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M78 34 C62 22 30 28 30 62 C30 92 66 94 78 80 V63 H62"/>
+          <ellipse cx="124" cy="60" rx="23" ry="30"/>
+          <path d="M168 30 V66 M168 89 V90"/>
+          </g>
+          <circle cx="104" cy="112" r="13" fill="#1d2140"/>
+          <path d="M98 130 L86 152 L64 155 M86 152 L112 164 L104 184 M96 137 L72 134 M96 137 L124 148" fill="none" stroke="#1d2140" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          EOF
+          rsvg-convert icon.svg -o app/res/drawable-nodpi/icon.png
+
+          cat > app/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.aafiq.gogorunner.ray" android:versionCode="1" android:versionName="1.0">
+            <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
+            <application android:label="GO! GO! Runner" android:icon="@drawable/icon"
+                android:hasCode="false" android:extractNativeLibs="true">
+              <activity android:name="android.app.NativeActivity" android:exported="true"
+                  android:screenOrientation="portrait" android:configChanges="orientation|keyboardHidden|screenSize"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                <meta-data android:name="android.app.lib_name" android:value="main"/>
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > game.c <<'EOF'
+          #include <math.h>
+          #include <stdio.h>
+          #include "raylib.h"
+          #include "rlgl.h"
+          #include <android_native_app_glue.h>
+          extern struct android_app *GetAndroidApp(void);
+
+          #define LANE 2.2f
+          enum { LOG, BRANCH, PIT, ROCK, CART, SPIKES, FIRE, AXE, COIN, MAGNET, SHIELD, DOUBLE };
+          enum { MAIN, PLAY, PAUSE, OVER, SHOP, SETTINGS };
+          typedef struct { int kind; float x, z; } Obj;
+          static struct { int best, wallet, up[3], gfx, sfx, amb; } sv = { 0, 0, {0,0,0}, 1, 1, 1 };
+          static Obj obj[256];
+          static int count, page, lane, safe, rows, nextPow, coins, shield;
+          static float px, py, vy, slide, speed, gtime, dist, nextRow, points, magnet, dbl, inv, t, camx, deadT;
+          static float bit[14][6];
+          static Sound sCoin, sOver, sPower, sJump, sSlide, sDash, sWind;
+          static Font font;
+          static int tapped, swiped, held;
+          static Vector2 touch, start;
+          static Color sky = {128,190,242,255}, road = {140,107,71,255}, land = {64,128,51,255}, leaf = {26,115,38,255};
+          static const Color WOOD = {115,64,26,255}, DARK = {20,20,20,255}, STEEL = {190,190,204,255},
+              SKIN = {242,191,140,255}, SHIRT = {217,51,38,255}, PANTS = {38,38,64,255}, BAG = {51,64,153,255};
+
+          static void savefile(int write) {
+              char path[512];
+              snprintf(path, sizeof path, "%s/save.bin", GetAndroidApp()->activity->internalDataPath);
+              FILE *f = fopen(path, write ? "wb" : "rb");
+              if (!f) return;
+              if (write) fwrite(&sv, sizeof sv, 1, f); else if (fread(&sv, sizeof sv, 1, f) != 1) {}
+              fclose(f);
+          }
+          static void play(Sound s, float vol) { if (sv.sfx) { SetSoundVolume(s, vol); PlaySound(s); } }
+          static float ease(float rate, float dt) { return 1.0f - expf(-rate * dt); }
+          static float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
+
+          /* shade = face light, then distance fog */
+          static Color lit(Color c, float shade, float z) {
+              float f = clampf((-z - 25.0f) / 65.0f, 0, 1);
+              return (Color){ c.r*shade*(1-f) + sky.r*f, c.g*shade*(1-f) + sky.g*f, c.b*shade*(1-f) + sky.b*f, c.a };
+          }
+          static void quad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color col) {
+              rlColor4ub(col.r, col.g, col.b, col.a);
+              rlVertex3f(a.x,a.y,a.z); rlVertex3f(b.x,b.y,b.z); rlVertex3f(c.x,c.y,c.z); rlVertex3f(d.x,d.y,d.z);
+          }
+          static void box(float x, float y, float z, float w, float h, float d, Color c) {
+              float l = x-w/2, r = x+w/2, b = y-h/2, u = y+h/2, k = z-d/2, n = z+d/2;
+              rlBegin(RL_QUADS);
+              quad((Vector3){l,b,n}, (Vector3){r,b,n}, (Vector3){r,u,n}, (Vector3){l,u,n}, lit(c, .85f, z));
+              quad((Vector3){l,u,n}, (Vector3){r,u,n}, (Vector3){r,u,k}, (Vector3){l,u,k}, lit(c, 1.0f, z));
+              if (camx < l) quad((Vector3){l,b,k}, (Vector3){l,b,n}, (Vector3){l,u,n}, (Vector3){l,u,k}, lit(c, .6f, z));
+              if (camx > r) quad((Vector3){r,b,n}, (Vector3){r,b,k}, (Vector3){r,u,k}, (Vector3){r,u,n}, lit(c, .6f, z));
+              rlEnd();
+          }
+          static void ball(float x, float y, float z, float r, Color c) { DrawSphereEx((Vector3){x,y,z}, r, 6, 10, lit(c, 1, z)); }
+          static void tube(Vector3 a, Vector3 b, float r1, float r2, Color c) { DrawCylinderEx(a, b, r1, r2, 10, lit(c, .9f, a.z)); }
+          static void shadow(float x, float z, float r) {
+              if (sv.gfx == 2) DrawCylinder((Vector3){x,.02f,z}, r, r, .01f, 12, (Color){0,0,0,80});
+          }
+
+          static void reset(void) {
+              count = lane = safe = rows = coins = shield = 0; nextPow = 20;
+              px = py = vy = slide = gtime = dist = nextRow = points = magnet = dbl = inv = t = camx = deadT = 0;
+              speed = 14;
+          }
+          static void add(int kind, int l, float z) { if (count < 256) obj[count++] = (Obj){ kind, l * LANE, z }; }
+          static void row(void) {
+              rows++;
+              int move = gtime > 30 ? (GetRandomValue(0,1) ? 1 : -1) : GetRandomValue(-1,1);
+              safe = (int)clampf(safe + move, -1, 1);
+              int other[2], n = 0;
+              for (int l = -1; l <= 1; l++) if (l != safe) other[n++] = l;
+              int first = GetRandomValue(0,1);
+              int many = GetRandomValue(0,999) < 1000 * fminf(.2f + gtime/80, .95f) ? 2 : 1;
+              for (int i = 0; i < many; i++) add(GetRandomValue(LOG, AXE), other[(first + i) % 2], -80);
+              if (rows >= nextPow) { nextPow = rows + GetRandomValue(25,40); add(GetRandomValue(MAGNET, DOUBLE), safe, -80); }
+              else if (gtime > 20 && GetRandomValue(0,999) < 1000 * fminf((gtime-20)/120, .6f)) {
+                  int easy[] = { LOG, BRANCH, PIT, SPIKES, FIRE };
+                  add(easy[GetRandomValue(0,4)], safe, -80);
+              } else for (int i = 0; i < 4; i++) add(COIN, safe, -77 - i*1.6f);
+          }
+          static void die(void) {
+              page = OVER; deadT = 0;
+              if ((int)points > sv.best) sv.best = (int)points;
+              sv.wallet += coins; coins = 0; savefile(1);
+              play(sOver, 1);
+              for (int i = 0; i < 14; i++) {
+                  float v[6] = { px, py+1, 0, GetRandomValue(-40,40)*.1f, GetRandomValue(30,90)*.1f, GetRandomValue(10,50)*.1f };
+                  for (int j = 0; j < 6; j++) bit[i][j] = v[j];
+              }
+          }
+          static void input(void) {
+              int down = GetTouchPointCount() > 0;
+              tapped = 0;
+              if (down) touch = GetTouchPosition(0);
+              if (down && !held) { start = touch; swiped = 0; }
+              if (!down && held && !swiped) tapped = 1;
+              held = down;
+              if (page != PLAY || !down || swiped) return;
+              float dx = touch.x - start.x, dy = touch.y - start.y, m = GetScreenWidth() * .07f;
+              if (dx*dx + dy*dy < m*m) return;
+              swiped = 1;
+              if (fabsf(dx) > fabsf(dy)) { lane = (int)clampf(lane + (dx > 0 ? 1 : -1), -1, 1); play(sDash, .25f); }
+              else if (dy < 0 && py == 0) { vy = 10; slide = 0; play(sJump, .25f); }
+              else if (dy > 0) { slide = .7f; vy = fminf(vy, -12); play(sSlide, .25f); }
+          }
+          static void step(float dt) {
+              gtime += dt;
+              speed = fminf(14 + gtime*.3f, 40);
+              float s = speed * dt;
+              int mult = dbl > 0 ? 2 : 1;
+              dist += s; points += s * mult;
+              if (dist >= nextRow) {
+                  nextRow += speed * fmaxf(1.1f - gtime*.004f, .75f) * (GetRandomValue(100,125) / 100.0f);
+                  row();
+              }
+              magnet = fmaxf(magnet-dt, 0); dbl = fmaxf(dbl-dt, 0); slide = fmaxf(slide-dt, 0); inv = fmaxf(inv-dt, 0);
+              vy -= (vy > 0 ? 28 : 36) * dt;
+              py = fmaxf(py + vy*dt, 0);
+              if (py == 0) vy = 0;
+              px += (lane*LANE - px) * ease(13, dt);
+              t += dt * speed * .8f;
+              float height = slide > 0 ? .7f : 1.8f;
+              for (int i = count-1; i >= 0; i--) {
+                  Obj *o = &obj[i];
+                  o->z += s;
+                  if (o->kind == COIN && magnet > 0 && o->z > -12) { o->x += (px - o->x)*ease(14,dt); o->z -= o->z*ease(14,dt); }
+                  float lo = 0, hi = 2.6f, depth = .7f;
+                  int item = o->kind >= COIN;
+                  if (o->kind == LOG || o->kind == FIRE) hi = .8f;
+                  if (o->kind == SPIKES) hi = .7f;
+                  if (o->kind == BRANCH) lo = 1.2f;
+                  if (o->kind == AXE) lo = .8f;
+                  if (o->kind == PIT) { lo = -1; hi = .15f; depth = 2.2f; }
+                  if (o->kind == ROCK) depth = 1.4f;
+                  if (o->kind == CART) depth = 4;
+                  if (item) { lo = .3f; hi = 1.5f; }
+                  int hit = fabsf(o->z) < depth/2 + .2f + s/2 && fabsf(o->x - px) < 1 && py < hi && py + height > lo;
+                  if (hit && item) {
+                      if (o->kind == COIN) { coins++; points += 10*mult; play(sCoin, 1); }
+                      else {
+                          play(sPower, 1);
+                          if (o->kind == MAGNET) magnet = 6 + 2*sv.up[0];
+                          else if (o->kind == SHIELD) shield = 1;
+                          else dbl = 8 + 2*sv.up[2];
+                      }
+                  } else if (hit && inv <= 0) {
+                      if (shield) { shield = 0; inv = 1.2f + .6f*sv.up[1]; } else { die(); return; }
+                  }
+                  if ((hit && item) || o->z > 8) obj[i] = obj[--count];
+              }
+          }
+          static void object(Obj o) {
+              float x = o.x, z = o.z;
+              if (o.kind != PIT) shadow(x, z, .6f);
+              switch (o.kind) {
+                  case LOG: tube((Vector3){x-1,.4f,z}, (Vector3){x+1,.4f,z}, .4f, .4f, WOOD); break;
+                  case BRANCH: box(x-1,1.2f,z,.15f,2.4f,.3f,WOOD); box(x+1,1.2f,z,.15f,2.4f,.3f,WOOD); box(x,1.75f,z,2,1.1f,.5f,leaf); break;
+                  case PIT: box(x,.02f,z,2.1f,.04f,2.2f,DARK); break;
+                  case ROCK: ball(x,.8f,z,1,STEEL); break;
+                  case CART:
+                      box(x,1.3f,z,1.8f,1.8f,4,WOOD);
+                      for (int k = -1; k <= 1; k += 2) tube((Vector3){x-1,.4f,z+1.3f*k}, (Vector3){x+1,.4f,z+1.3f*k}, .4f, .4f, DARK);
+                      break;
+                  case SPIKES: for (int k = -1; k <= 1; k++) tube((Vector3){x+.55f*k,0,z}, (Vector3){x+.55f*k,.7f,z}, .22f, 0, STEEL); break;
+                  case FIRE: for (int k = -1; k <= 1; k++) tube((Vector3){x+.6f*k,0,z}, (Vector3){x+.6f*k,.9f+.2f*sinf(t+k),z}, .35f, 0, ORANGE); break;
+                  case AXE: box(x,2.2f,z,.12f,2,.12f,WOOD); box(x,1.2f,z,1.4f,.9f,.2f,STEEL); break;
+                  case COIN: tube((Vector3){x,.9f,z-.05f}, (Vector3){x,.9f,z+.05f}, .35f, .35f, GOLD); break;
+                  case MAGNET: ball(x,1,z,.5f,PURPLE); break;
+                  case SHIELD: ball(x,1,z,.5f,SKYBLUE); break;
+                  default: ball(x,1,z,.5f,LIME);
+              }
+          }
+          static void runner(void) {
+              int duck = slide > 0;
+              float low = duck ? .55f : 0, sw = sinf(t) * (py > 0 ? .1f : .35f);
+              shadow(px, 0, .5f);
+              for (int k = -1; k <= 1; k += 2) {
+                  if (duck) box(px+.2f*k,.2f,-.4f,.22f,.22f,.8f,PANTS);
+                  else tube((Vector3){px+.2f*k,py+.75f,0}, (Vector3){px+.2f*k,py+.08f+(py > 0 ? .3f : 0),-sw*k}, .13f, .11f, PANTS);
+                  tube((Vector3){px+.4f*k,py+1.35f-low,0}, (Vector3){px+.5f*k,py+.8f-low,sw*k}, .1f, .08f, SKIN);
+              }
+              box(px,py+1.05f-low,0,.7f,.7f,.4f,SHIRT);
+              box(px,py+1.1f-low,.3f,.5f,.5f,.2f,BAG);
+              ball(px,py+1.68f-low,0,.28f,SKIN);
+              ball(px,py+1.76f-low,.06f,.29f,DARK);
+              if (shield) DrawSphereWires((Vector3){px,py+1,0}, 1.2f, 6, 8, SKYBLUE);
+          }
+          static void world(float dt) {
+              Camera3D cam = { {camx,5,7}, {camx,1.25f,-2.27f}, {0,1,0}, 70, CAMERA_PERSPECTIVE };
+              BeginMode3D(cam);
+              rlDisableBackfaceCulling();
+              box(0,-.8f,-50,80,1,130,land);
+              box(0,-.5f,-50,7.4f,1,130,road);
+              if (sv.gfx > 0) for (int i = 0; i < 8; i++) {
+                  float x = (i % 2 ? 1 : -1) * (17 + (i*7) % 13), z = -35 - i*8;
+                  tube((Vector3){x,-1,z}, (Vector3){x,8 + (i*5) % 7,z}, 11, 0, (Color){80,100,120,255});
+              }
+              for (int i = 0; i < 20; i++) box(0,.01f, fmodf(dist + i*5, 100) - 90, 7.4f,.02f,.2f,WOOD);
+              for (int i = 0; i < 20; i += sv.gfx ? 1 : 2) {
+                  float z = fmodf(dist + i*5, 100) - 90, x = i % 2 ? 5.5f : -5.5f;
+                  box(x,1,z,.5f,2,.5f,WOOD);
+                  ball(x,2.8f,z,1.3f,leaf);
+              }
+              for (int i = 0; i < count; i++) object(obj[i]);
+              if (page == OVER) for (int i = 0; i < 14; i++) {
+                  float *b = bit[i];
+                  b[4] -= 18*dt; b[0] += b[3]*dt; b[1] += b[4]*dt; b[2] += b[5]*dt;
+                  if (b[1] < .15f) { b[1] = .15f; b[4] *= -.4f; b[3] *= .8f; b[5] *= .8f; }
+                  box(b[0],b[1],b[2],.3f,.3f,.3f,SHIRT);
+              } else runner();
+              rlDrawRenderBatchActive();
+              rlEnableBackfaceCulling();
+              EndMode3D();
+          }
+          static void text(const char *s, float x, float y, float size) {
+              DrawTextEx(font, s, (Vector2){x+3,y+3}, size, 1, BLACK);
+              DrawTextEx(font, s, (Vector2){x,y}, size, 1, WHITE);
+          }
+          static int button(const char *label, int i) {
+              float w = GetScreenWidth(), h = GetScreenHeight(), fs = w / 22;
+              Rectangle r = { w*.15f, h*.38f + i*h*.085f, w*.7f, h*.07f };
+              DrawRectangleRounded(r, .3f, 6, (Color){0,0,0,170});
+              Vector2 m = MeasureTextEx(font, label, fs, 1);
+              text(label, r.x + (r.width - m.x)/2, r.y + (r.height - m.y)/2, fs);
+              int hit = tapped && CheckCollisionPointRec(touch, r);
+              if (hit) tapped = 0;
+              return hit;
+          }
+          static void menus(void) {
+              float w = GetScreenWidth(), h = GetScreenHeight(), fs = w / 20;
+              if (page == PLAY) {
+                  text(TextFormat("Score %d   Coins %d\nBest %d   Level %d", (int)points, coins, sv.best, 1 + (int)(gtime/20)), w*.04f, h*.04f, fs);
+                  if (magnet > 0) text(TextFormat("MAGNET %d", (int)ceilf(magnet)), w*.04f, h*.14f, fs);
+                  if (dbl > 0) text(TextFormat("DOUBLE %d", (int)ceilf(dbl)), w*.04f, h*.17f, fs);
+                  Rectangle p = { w*.84f, h*.035f, w*.13f, w*.11f };
+                  DrawRectangleRounded(p, .3f, 6, (Color){0,0,0,150});
+                  text("II", p.x + p.width*.36f, p.y + p.height*.22f, fs);
+                  if (tapped && CheckCollisionPointRec(touch, p)) page = PAUSE;
+                  return;
+              }
+              const char *title = page == OVER ? TextFormat("GAME OVER\nScore %d\nBest %d", (int)points, sv.best)
+                  : page == SHOP ? TextFormat("SHOP\nCoins %d", sv.wallet)
+                  : page == PAUSE ? "PAUSED" : page == SETTINGS ? "SETTINGS" : TextFormat("GO! GO! Runner\nBest %d\nBank %d", sv.best, sv.wallet);
+              text(title, w*.12f, h*.14f, w/13);
+              if (page == MAIN) {
+                  if (button("PLAY", 0)) { reset(); page = PLAY; }
+                  else if (button("SHOP", 1)) page = SHOP;
+                  else if (button("SETTINGS", 2)) page = SETTINGS;
+              } else if (page == PAUSE) {
+                  if (button("RESUME", 0)) page = PLAY;
+                  else if (button("MAIN MENU", 1)) { sv.wallet += coins; savefile(1); reset(); page = MAIN; }
+              } else if (page == OVER) {
+                  if (deadT > .8f && button("RUN AGAIN", 2)) { reset(); page = PLAY; }
+                  else if (deadT > .8f && button("MAIN MENU", 3)) { reset(); page = MAIN; }
+              } else if (page == SHOP) {
+                  const char *names[] = { "MAGNET", "SHIELD", "DOUBLE" };
+                  int price[] = { 100, 250, 500, 900, 1500 };
+                  for (int i = 0; i < 3; i++) {
+                      int l = sv.up[i];
+                      if (button(l < 5 ? TextFormat("%s Lv%d [%d]", names[i], l, price[l]) : TextFormat("%s MAX", names[i]), i)
+                              && l < 5 && sv.wallet >= price[l]) { sv.wallet -= price[l]; sv.up[i]++; savefile(1); play(sPower, 1); }
+                  }
+                  if (button("BACK", 4)) page = MAIN;
+              } else {
+                  const char *g[] = { "LOW", "MEDIUM", "HIGH" };
+                  if (button(TextFormat("GRAPHICS: %s", g[sv.gfx]), 0)) { sv.gfx = (sv.gfx + 1) % 3; savefile(1); }
+                  if (button(sv.sfx ? "SFX: ON" : "SFX: OFF", 1)) { sv.sfx = !sv.sfx; savefile(1); }
+                  if (button(sv.amb ? "AMBIENT: ON" : "AMBIENT: OFF", 2)) { sv.amb = !sv.amb; savefile(1); }
+                  if (button("BACK", 4)) page = MAIN;
+              }
+          }
+          static Color mix(Color a, Color b, float k) {
+              return (Color){ a.r + roundf((b.r-a.r)*k), a.g + roundf((b.g-a.g)*k), a.b + roundf((b.b-a.b)*k), 255 };
+          }
+
+          int main(void) {
+              savefile(0);
+              if (sv.gfx == 2) SetConfigFlags(FLAG_MSAA_4X_HINT);
+              InitWindow(0, 0, "GO! GO! Runner");
+              InitAudioDevice();
+              int w = GetScreenWidth(), h = GetScreenHeight();
+              RenderTexture2D lowres = LoadRenderTexture(w*.65f, h*.65f);
+              SetTextureFilter(lowres.texture, TEXTURE_FILTER_BILINEAR);
+              font = LoadFontEx("hud.ttf", w/12, NULL, 0);
+              SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
+              sCoin = LoadSound("coin.mp3"); sOver = LoadSound("gameover.mp3"); sPower = LoadSound("power.mp3");
+              sJump = LoadSound("jump.wav"); sSlide = LoadSound("slide.wav"); sDash = LoadSound("dash.wav"); sWind = LoadSound("wind.wav");
+              SetSoundVolume(sWind, .3f);
+              const Color biome[4][4] = {
+                  { {128,190,242,255}, {140,107,71,255}, {64,128,51,255}, {26,115,38,255} },
+                  { {242,166,102,255}, {179,115,64,255}, {217,179,102,255}, {153,102,26,255} },
+                  { {204,217,230,255}, {179,191,204,255}, {242,245,255,255}, {153,179,191,255} },
+                  { {13,18,46,255}, {64,56,77,255}, {20,38,31,255}, {13,51,51,255} } };
+              reset();
+              page = MAIN;
+              while (!WindowShouldClose()) {
+                  float dt = fminf(GetFrameTime(), .05f);
+                  if (!sv.amb) StopSound(sWind); else if (!IsSoundPlaying(sWind)) PlaySound(sWind);
+                  input();
+                  if (page == PLAY) step(dt);
+                  if (page == OVER) deadT += dt;
+                  const Color *b = biome[(int)(gtime/30) % 4];
+                  float k = ease(1.5f, dt);
+                  sky = mix(sky, b[0], k); road = mix(road, b[1], k); land = mix(land, b[2], k); leaf = mix(leaf, b[3], k);
+                  camx += (px*.5f - camx) * ease(8, dt);
+                  float wdt = page == PAUSE ? 0 : dt;
+                  if (sv.gfx == 0) { BeginTextureMode(lowres); ClearBackground(sky); world(wdt); EndTextureMode(); }
+                  BeginDrawing();
+                  ClearBackground(sky);
+                  if (sv.gfx == 0) DrawTexturePro(lowres.texture,
+                      (Rectangle){0, 0, lowres.texture.width, -lowres.texture.height}, (Rectangle){0, 0, w, h}, (Vector2){0, 0}, 0, WHITE);
+                  else world(wdt);
+                  menus();
+                  EndDrawing();
+              }
+              CloseAudioDevice();
+              CloseWindow();
+              return 0;
+          }
+          EOF
+
+      - name: Build APKs
+        run: |
+          NDK=$ANDROID_NDK_LATEST_HOME
+          BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          GLUE=$NDK/sources/android/native_app_glue
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -n1)
+          JAR=$ANDROID_HOME/platforms/android-34/android.jar
+          keytool -genkeypair -keystore key.jks -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug"
+          R=raylib/src
+          "$BT/aapt2" compile --dir app/res -o res.zip
+          for pair in arm64:arm64-v8a:aarch64-linux-android24 arm32:armeabi-v7a:armv7a-linux-androideabi24; do
+            IFS=: read -r name abi target <<< "$pair"
+            mkdir -p pkg-$name/lib/$abi
+            "$BIN/$target-clang" -shared -fPIC -Os -ffunction-sections -fdata-sections \
+              -DPLATFORM_ANDROID -DGRAPHICS_API_OPENGL_ES2 -I$R -I$GLUE \
+              game.c $R/rcore.c $R/rshapes.c $R/rtextures.c $R/rtext.c $R/rmodels.c $R/utils.c $R/raudio.c \
+              $GLUE/android_native_app_glue.c \
+              -u ANativeActivity_onCreate -Wl,--gc-sections -Wl,-z,max-page-size=16384 -s \
+              -llog -landroid -lEGL -lGLESv2 -lOpenSLES -lm -ldl \
+              -o pkg-$name/lib/$abi/libmain.so
+            "$BT/aapt2" link -o $name.apk -I "$JAR" --manifest app/AndroidManifest.xml -A app/assets \
+              --min-sdk-version 24 --target-sdk-version 34 res.zip
+            (cd pkg-$name && zip -q -r ../$name.apk lib)
+            "$BT/zipalign" -f -p 4 $name.apk aligned-$name.apk
+            "$BT/apksigner" sign --ks key.jks --ks-pass pass:android --out out/GOGORunner-ray-$name.apk aligned-$name.apk
+          done
+          rm -f out/*.idsig
+          ls -lh out
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "raylib-${{ github.run_number }}-${{ github.run_attempt }}" out/*.apk \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GO! GO! Runner (raylib) ${{ github.run_number }}" \
+            --notes "arm64: most phones. arm32: old 32-bit phones."
