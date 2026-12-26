@@ -6,6 +6,9 @@ on:
 env:
   GODOT: "4.3"
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -595,10 +598,10 @@ jobs:
 
           [preset.0.options]
           gradle_build/use_gradle_build=false
-          architectures/armeabi-v7a=true
+          architectures/armeabi-v7a=false
           architectures/arm64-v8a=true
-          version/code=7
-          version/name="7.0"
+          version/code=8
+          version/name="8.0"
           package/unique_name="com.aafiq.lanerunner"
           package/name="GO! GO! Runner"
           package/signed=true
@@ -611,18 +614,31 @@ jobs:
             if [ ! -f "$f.mp3" ]; then echo "::error::$f.mp3 not found in repo root"; exit 1; fi
           done
           if ! command -v ffmpeg >/dev/null; then sudo apt-get update -q; sudo apt-get install -y -q ffmpeg; fi
-          ffmpeg -y -loglevel error -i coin.mp3 -t 2 -b:a 128k game/coin.mp3
-          cp gameover.mp3 power.mp3 game/
+          ffmpeg -y -loglevel error -i coin.mp3 -t 2 -ac 1 -ar 32000 -b:a 48k -map_metadata -1 -vn game/coin.mp3
+          for f in gameover power; do
+            ffmpeg -y -loglevel error -i $f.mp3 -ac 1 -ar 32000 -b:a 48k -map_metadata -1 -vn game/$f.mp3
+          done
 
       - name: Export APK
         run: |
           godot --headless --path game --import
           godot --headless --path game --quit-after 120 2>&1 | tee run.log
           if grep -q "SCRIPT ERROR" run.log; then exit 1; fi
-          godot --headless --path game --export-debug Android "$PWD/out/GOGORunner.apk"
-          test -s out/GOGORunner.apk
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$HOME/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=android
+          godot --headless --path game --export-release Android "$PWD/out/GOGORunner-arm64.apk"
+          sed -i 's|architectures/armeabi-v7a=false|architectures/armeabi-v7a=true|; s|architectures/arm64-v8a=true|architectures/arm64-v8a=false|' game/export_presets.cfg
+          godot --headless --path game --export-release Android "$PWD/out/GOGORunner-arm32.apk"
+          test -s out/GOGORunner-arm64.apk
+          test -s out/GOGORunner-arm32.apk
+          ls -lh out
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: GOGORunner-APK
-          path: out/GOGORunner.apk
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ github.run_number }}-${{ github.run_attempt }}" out/*.apk \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GO! GO! Runner build ${{ github.run_number }}" \
+            --notes "arm64: most phones. arm32: old 32-bit phones." --latest
