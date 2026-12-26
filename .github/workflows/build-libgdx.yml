@@ -1,0 +1,458 @@
+name: Build GO GO Runner (libGDX)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Generate project
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ffmpeg librsvg2-bin fonts-dejavu-core
+          M=game/src/main
+          mkdir -p $M/assets $M/java/com/aafiq/runner $M/res/drawable-nodpi
+          for f in coin gameover power; do
+            test -f $f.mp3 || { echo "::error::$f.mp3 missing"; exit 1; }
+            L=""; [ $f = coin ] && L="-t 2"
+            ffmpeg -y -loglevel error -i $f.mp3 $L -vn -ac 1 -ar 32000 -b:a 48k $M/assets/$f.mp3
+          done
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf $M/assets/hud.ttf
+
+          cat > sfx.py <<'EOF'
+          import wave, struct, random, math
+          def noise(name, secs, smooth, vol):
+              rate, low, out = 11025, 0.0, []
+              n = int(rate * secs)
+              for i in range(n):
+                  k = i / n
+                  low += (random.uniform(-1, 1) - low) * smooth
+                  v = low * (min(1, k*20, (1-k)*20) if secs > 2 else math.sin(math.pi * k))
+                  t = (i / rate) % 2.7
+                  if secs > 2 and t < 0.45 and t % 0.15 < 0.09:
+                      v += math.sin(math.tau * (2600 + 2000 * (t % 0.15)) * t) * 0.05
+                  out.append(int(max(-1, min(1, v * vol)) * 30000))
+              w = wave.open('game/src/main/assets/%s.wav' % name, 'wb')
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+              w.writeframes(struct.pack('<%dh' % n, *out))
+          noise('jump', 0.3, 0.2, 0.5)
+          noise('slide', 0.5, 0.1, 0.5)
+          noise('dash', 0.18, 0.35, 0.4)
+          noise('wind', 8.0, 0.03, 0.8)
+          EOF
+          python3 sfx.py
+
+          cat > icon.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">
+          <rect width="192" height="192" rx="36" fill="#ff7a1a"/>
+          <path d="M55 192 L82 120 H110 L137 192Z" fill="#5a3a24"/>
+          <g fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M78 34 C62 22 30 28 30 62 C30 92 66 94 78 80 V63 H62"/>
+          <ellipse cx="124" cy="60" rx="23" ry="30"/>
+          <path d="M168 30 V66 M168 89 V90"/>
+          </g>
+          <circle cx="104" cy="112" r="13" fill="#1d2140"/>
+          <path d="M98 130 L86 152 L64 155 M86 152 L112 164 L104 184 M96 137 L72 134 M96 137 L124 148" fill="none" stroke="#1d2140" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          EOF
+          rsvg-convert icon.svg -o $M/res/drawable-nodpi/icon.png
+
+          cat > game/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'runner'
+          EOF
+          echo 'android.useAndroidX=true' > game/gradle.properties
+          cat > game/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.aafiq.runner'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.aafiq.gogorunner.gdx'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              sourceSets { main { jniLibs.srcDirs = ['libs'] } }
+              splits { abi { enable true; reset(); include 'arm64-v8a', 'armeabi-v7a'; universalApk false } }
+              buildTypes { release { signingConfig signingConfigs.debug } }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              lint { checkReleaseBuilds false }
+          }
+          configurations { natives }
+          def v = '1.12.1'
+          dependencies {
+              implementation "com.badlogicgames.gdx:gdx:$v"
+              implementation "com.badlogicgames.gdx:gdx-backend-android:$v"
+              implementation "com.badlogicgames.gdx:gdx-freetype:$v"
+              ['arm64-v8a', 'armeabi-v7a'].each {
+                  natives "com.badlogicgames.gdx:gdx-platform:$v:natives-$it"
+                  natives "com.badlogicgames.gdx:gdx-freetype-platform:$v:natives-$it"
+              }
+          }
+          tasks.register('copyNatives') {
+              doLast {
+                  configurations.natives.files.each { f ->
+                      def abi = f.name.contains('arm64') ? 'arm64-v8a' : 'armeabi-v7a'
+                      copy { from zipTree(f); into "libs/$abi"; include '*.so' }
+                  }
+              }
+          }
+          tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn 'copyNatives' }
+          EOF
+
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
+            <application android:label="GO! GO! Runner" android:icon="@drawable/icon">
+              <activity android:name=".Main" android:exported="true" android:screenOrientation="portrait"
+                  android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > $M/java/com/aafiq/runner/Main.java <<'EOF'
+          package com.aafiq.runner;
+          import android.os.Bundle;
+          import com.badlogic.gdx.backends.android.*;
+
+          public class Main extends AndroidApplication {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  AndroidApplicationConfiguration c = new AndroidApplicationConfiguration();
+                  c.useImmersiveMode = true;
+                  c.numSamples = 2;
+                  initialize(new Game(), c);
+              }
+          }
+          EOF
+
+          cat > $M/java/com/aafiq/runner/Game.java <<'EOF'
+          package com.aafiq.runner;
+          import com.badlogic.gdx.*;
+          import com.badlogic.gdx.audio.*;
+          import com.badlogic.gdx.graphics.*;
+          import com.badlogic.gdx.graphics.g2d.*;
+          import com.badlogic.gdx.graphics.g2d.freetype.FreeTypeFontGenerator;
+          import com.badlogic.gdx.graphics.g3d.*;
+          import com.badlogic.gdx.graphics.g3d.attributes.ColorAttribute;
+          import com.badlogic.gdx.graphics.g3d.environment.DirectionalLight;
+          import com.badlogic.gdx.graphics.g3d.utils.ModelBuilder;
+          import com.badlogic.gdx.math.MathUtils;
+          import java.util.ArrayList;
+
+          public class Game extends ApplicationAdapter {
+              static final float LANE = 2.2f;
+              static final int BOX = 0, BALL = 1, TUBE = 2, CONE = 3;
+              static final String[] HARD = {"log","branch","pit","rock","cart","spikes","fire","axe"};
+              static final Color WOOD = c(.45f,.25f,.1f), DARK = c(.08f,.08f,.08f), STEEL = c(.75f,.75f,.8f),
+                  SKIN = c(.95f,.75f,.55f), SHIRT = c(.85f,.2f,.15f), PANTS = c(.15f,.15f,.25f), BAG = c(.2f,.25f,.6f),
+                  ORANGE = c(1,.45f,0), GOLD = c(1,.8f,.05f), PURPLE = c(.7f,.2f,.9f), CYAN = c(.1f,.7f,1), GREEN = c(.1f,.8f,.3f);
+              static final Color[][] BIOME = {
+                  {c(.5f,.75f,.95f), c(.55f,.42f,.28f), c(.25f,.5f,.2f), c(.1f,.45f,.15f)},
+                  {c(.95f,.65f,.4f), c(.7f,.45f,.25f), c(.85f,.7f,.4f), c(.6f,.4f,.1f)},
+                  {c(.8f,.85f,.9f), c(.7f,.75f,.8f), c(.95f,.96f,1), c(.6f,.7f,.75f)},
+                  {c(.05f,.07f,.18f), c(.25f,.22f,.3f), c(.08f,.15f,.12f), c(.05f,.2f,.2f)}};
+              static Color c(float r, float g, float b) { return new Color(r, g, b, 1); }
+
+              static class Obj { String kind; float x, z; Obj(String k, float x, float z) { kind = k; this.x = x; this.z = z; } }
+              static class Bit { float x, y, z, vx, vy, vz, a; }
+
+              final Model[] models = new Model[4];
+              final ArrayList<ArrayList<ModelInstance>> pool = new ArrayList<>();
+              final int[] used = new int[4];
+              final ArrayList<Obj> objs = new ArrayList<>();
+              final ArrayList<Bit> bits = new ArrayList<>();
+              final Color[] col = new Color[4];
+              ModelBatch batch; Environment env; PerspectiveCamera cam; SpriteBatch ui; BitmapFont font;
+              ColorAttribute fog;
+              Sound coin, over, power, jump, slideS, dash; Music wind; Preferences prefs;
+              int lane, safe, rows, nextPower, coins, best;
+              float x, py, vy, slide, speed, time, dist, nextRow, points, magnet, dbl, inv, t, deadT, sx, sy, squash;
+              boolean shield, dead, swiped;
+
+              @Override public void create() {
+                  ModelBuilder mb = new ModelBuilder();
+                  long a = VertexAttributes.Usage.Position | VertexAttributes.Usage.Normal;
+                  models[BOX] = mb.createBox(1, 1, 1, mat(), a);
+                  models[BALL] = mb.createSphere(1, 1, 1, 12, 8, mat(), a);
+                  models[TUBE] = mb.createCylinder(1, 1, 1, 12, mat(), a);
+                  models[CONE] = mb.createCone(1, 1, 1, 8, mat(), a);
+                  for (int i = 0; i < 4; i++) { pool.add(new ArrayList<ModelInstance>()); col[i] = new Color(BIOME[0][i]); }
+                  batch = new ModelBatch();
+                  env = new Environment();
+                  env.set(new ColorAttribute(ColorAttribute.AmbientLight, .6f, .6f, .6f, 1));
+                  fog = new ColorAttribute(ColorAttribute.Fog, col[0]);
+                  env.set(fog);
+                  env.add(new DirectionalLight().set(.6f, .6f, .55f, -.4f, -.8f, -.4f));
+                  cam = new PerspectiveCamera(70, Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
+                  cam.near = .5f; cam.far = 100;
+                  ui = new SpriteBatch();
+                  FreeTypeFontGenerator gen = new FreeTypeFontGenerator(Gdx.files.internal("hud.ttf"));
+                  FreeTypeFontGenerator.FreeTypeFontParameter p = new FreeTypeFontGenerator.FreeTypeFontParameter();
+                  p.size = Gdx.graphics.getWidth() / 18;
+                  p.borderWidth = 3;
+                  font = gen.generateFont(p);
+                  gen.dispose();
+                  coin = snd("coin.mp3"); over = snd("gameover.mp3"); power = snd("power.mp3");
+                  jump = snd("jump.wav"); slideS = snd("slide.wav"); dash = snd("dash.wav");
+                  wind = Gdx.audio.newMusic(Gdx.files.internal("wind.wav"));
+                  wind.setLooping(true); wind.setVolume(.3f); wind.play();
+                  prefs = Gdx.app.getPreferences("gogo");
+                  best = prefs.getInteger("best", 0);
+                  reset();
+                  Gdx.input.setInputProcessor(new InputAdapter() {
+                      @Override public boolean touchDown(int tx, int ty, int ptr, int btn) {
+                          if (dead && deadT > .6f) reset();
+                          sx = tx; sy = ty; swiped = false;
+                          return true;
+                      }
+                      @Override public boolean touchDragged(int tx, int ty, int ptr) {
+                          if (swiped || dead) return true;
+                          float dx = tx - sx, dy = ty - sy, min = Gdx.graphics.getWidth() * .07f;
+                          if (dx * dx + dy * dy < min * min) return true;
+                          swiped = true;
+                          if (Math.abs(dx) > Math.abs(dy)) {
+                              lane = MathUtils.clamp(lane + (dx > 0 ? 1 : -1), -1, 1);
+                              dash.play(.25f);
+                          } else if (dy < 0 && py == 0) {
+                              vy = 10; slide = 0; jump.play(.25f);
+                          } else if (dy > 0) {
+                              slide = .7f; vy = Math.min(vy, -12); slideS.play(.25f);
+                          }
+                          return true;
+                      }
+                  });
+              }
+
+              Material mat() { return new Material(ColorAttribute.createDiffuse(Color.WHITE)); }
+              Sound snd(String n) { return Gdx.audio.newSound(Gdx.files.internal(n)); }
+
+              void reset() {
+                  objs.clear(); bits.clear();
+                  lane = safe = rows = coins = 0; nextPower = 20;
+                  x = py = vy = slide = time = dist = nextRow = points = magnet = dbl = inv = t = deadT = squash = 0;
+                  speed = 14; shield = dead = false;
+              }
+
+              void add(String k, int l, float z) { objs.add(new Obj(k, l * LANE, z)); }
+
+              void row() {
+                  rows++;
+                  int move = time > 30 ? (MathUtils.randomBoolean() ? 1 : -1) : MathUtils.random(-1, 1);
+                  safe = MathUtils.clamp(safe + move, -1, 1);
+                  ArrayList<Integer> others = new ArrayList<>();
+                  for (int l = -1; l <= 1; l++) if (l != safe) others.add(l);
+                  if (MathUtils.randomBoolean()) java.util.Collections.swap(others, 0, 1);
+                  int n = MathUtils.random() < Math.min(.2f + time / 80, .95f) ? 2 : 1;
+                  for (int i = 0; i < n; i++) add(HARD[MathUtils.random(HARD.length - 1)], others.get(i), -80);
+                  if (rows >= nextPower) {
+                      nextPower = rows + MathUtils.random(25, 40);
+                      add(new String[]{"magnet","shield","double"}[MathUtils.random(2)], safe, -80);
+                  } else if (time > 20 && MathUtils.random() < Math.min((time - 20) / 120, .6f)) {
+                      add(new String[]{"log","branch","pit","spikes","fire"}[MathUtils.random(4)], safe, -80);
+                  } else {
+                      for (int i = 0; i < 4; i++) add("coin", safe, -77 - i * 1.6f);
+                  }
+              }
+
+              static float ease(float rate, float dt) { return 1 - (float) Math.exp(-rate * dt); }
+
+              void die() {
+                  dead = true;
+                  best = Math.max(best, (int) points);
+                  prefs.putInteger("best", best); prefs.flush();
+                  over.play();
+                  for (int i = 0; i < 14; i++) {
+                      Bit b = new Bit();
+                      b.x = x; b.y = py + 1; b.vx = MathUtils.random(-4f, 4f); b.vy = MathUtils.random(3f, 9f); b.vz = MathUtils.random(1f, 5f);
+                      bits.add(b);
+                  }
+              }
+
+              void step(float dt) {
+                  time += dt;
+                  speed = Math.min(14 + time * .3f, 40);
+                  float s = speed * dt;
+                  int mult = dbl > 0 ? 2 : 1;
+                  dist += s; points += s * mult;
+                  if (dist >= nextRow) {
+                      nextRow += speed * Math.max(1.1f - time * .004f, .75f) * MathUtils.random(1f, 1.25f);
+                      row();
+                  }
+                  magnet = Math.max(magnet - dt, 0); dbl = Math.max(dbl - dt, 0);
+                  slide = Math.max(slide - dt, 0); inv = Math.max(inv - dt, 0);
+                  boolean air = py > 0;
+                  vy -= (vy > 0 ? 28 : 36) * dt;
+                  py = Math.max(py + vy * dt, 0);
+                  if (py == 0) { vy = 0; if (air) squash = .2f; }
+                  squash += (0 - squash) * ease(12, dt);
+                  x += (lane * LANE - x) * ease(13, dt);
+                  t += dt * speed * .8f;
+                  float height = slide > 0 ? .7f : 1.8f;
+                  for (int i = objs.size() - 1; i >= 0; i--) {
+                      Obj o = objs.get(i);
+                      o.z += s;
+                      if (o.kind.equals("coin") && magnet > 0 && o.z > -12) {
+                          o.x += (x - o.x) * ease(14, dt); o.z -= o.z * ease(14, dt);
+                      }
+                      float lo = 0, hi = 2.6f, depth = .7f;
+                      boolean item = false;
+                      switch (o.kind) {
+                          case "log": hi = .8f; break;
+                          case "branch": lo = 1.2f; break;
+                          case "pit": lo = -1; hi = .15f; depth = 2.2f; break;
+                          case "rock": depth = 1.4f; break;
+                          case "cart": depth = 4; break;
+                          case "spikes": hi = .7f; break;
+                          case "fire": hi = .8f; break;
+                          case "axe": lo = .8f; break;
+                          default: item = true; lo = .3f; hi = 1.5f;
+                      }
+                      boolean hit = Math.abs(o.z) < depth / 2 + .2f + s / 2 && Math.abs(o.x - x) < 1 && py < hi && py + height > lo;
+                      if (hit && item) {
+                          if (o.kind.equals("coin")) { coins++; points += 10 * mult; coin.stop(); coin.play(); }
+                          else {
+                              power.play();
+                              if (o.kind.equals("magnet")) magnet = 6; else if (o.kind.equals("double")) dbl = 8; else shield = true;
+                          }
+                      } else if (hit && inv <= 0) {
+                          if (shield) { shield = false; inv = 1.2f; } else { die(); return; }
+                      }
+                      if ((hit && item) || o.z > 10) objs.remove(i);
+                  }
+              }
+
+              // y = bottom-left world height of the shape centre; rx, rz in degrees
+              void draw(int shape, float px, float y, float z, float w, float h, float d, Color color, float rx, float rz) {
+                  ArrayList<ModelInstance> list = pool.get(shape);
+                  if (used[shape] == list.size()) list.add(new ModelInstance(models[shape]));
+                  ModelInstance m = list.get(used[shape]++);
+                  m.transform.setToTranslation(px, y, z).rotate(1, 0, 0, rx).rotate(0, 0, 1, rz).scale(w, h, d);
+                  ((ColorAttribute) m.materials.get(0).get(ColorAttribute.Diffuse)).color.set(color);
+                  batch.render(m, env);
+              }
+              void box(float px, float y, float z, float w, float h, float d, Color color) { draw(BOX, px, y, z, w, h, d, color, 0, 0); }
+              void ball(float px, float y, float z, float size, Color color) { draw(BALL, px, y, z, size, size, size, color, 0, 0); }
+
+              void object(Obj o) {
+                  float px = o.x, z = o.z;
+                  switch (o.kind) {
+                      case "log": draw(TUBE, px, .4f, z, .8f, 2, .8f, WOOD, 0, 90); break;
+                      case "branch":
+                          box(px - 1, 1.2f, z, .15f, 2.4f, .3f, WOOD); box(px + 1, 1.2f, z, .15f, 2.4f, .3f, WOOD);
+                          box(px, 1.75f, z, 2, 1.1f, .5f, col[3]); break;
+                      case "pit": box(px, .02f, z, 2.1f, .04f, 2.2f, DARK); break;
+                      case "rock": ball(px, .8f, z, 2, STEEL); break;
+                      case "cart":
+                          box(px, 1.3f, z, 1.8f, 1.8f, 4, WOOD);
+                          draw(TUBE, px, .4f, z - 1.3f, .8f, 2, .8f, DARK, 0, 90); draw(TUBE, px, .4f, z + 1.3f, .8f, 2, .8f, DARK, 0, 90); break;
+                      case "spikes": for (int i = -1; i <= 1; i++) draw(CONE, px + i * .55f, .35f, z, .45f, .7f, .45f, STEEL, 0, 0); break;
+                      case "fire":
+                          for (int i = -1; i <= 1; i++) draw(CONE, px + i * .6f, .45f, z, .7f, .9f + .2f * MathUtils.sin(t + i), .7f, ORANGE, 0, 0);
+                          ball(px, .3f, z + .3f, .5f, GOLD); break;
+                      case "axe": box(px, 2.2f, z, .12f, 2, .12f, WOOD); box(px, 1.2f, z, 1.4f, .9f, .2f, STEEL); break;
+                      case "coin": draw(TUBE, px, .9f, z, .7f, .1f, .7f, GOLD, 90, 0); break;
+                      case "magnet": ball(px, 1, z, 1, PURPLE); break;
+                      case "shield": ball(px, 1, z, 1, CYAN); break;
+                      default: ball(px, 1, z, 1, GREEN);
+                  }
+              }
+
+              void player(float dt) {
+                  boolean duck = slide > 0;
+                  float low = duck ? .55f : 0, swing = MathUtils.sin(t) * (py > 0 ? 15 : 45);
+                  for (int side = -1; side <= 1; side += 2) {
+                      float leg = swing * side, rad = leg * MathUtils.degreesToRadians;
+                      if (duck) box(x + side * .2f, .2f, -.4f, .22f, .22f, .8f, PANTS);
+                      else draw(BOX, x + side * .2f, py + .38f, -MathUtils.sin(rad) * .35f, .22f, .72f * (1 - squash), .22f, PANTS, leg, 0);
+                      draw(BOX, x + side * .47f, py + 1.05f - low, MathUtils.sin(rad) * .25f, .18f, .65f, .18f, SKIN, -leg, 0);
+                  }
+                  box(x, py + 1.05f - low - squash, 0, .7f, .7f, .4f, SHIRT);
+                  box(x, py + 1.1f - low - squash, .3f, .5f, .5f, .2f, BAG);
+                  ball(x, py + 1.68f - low - squash, 0, .56f, SKIN);
+                  ball(x, py + 1.76f - low - squash, .06f, .57f, DARK);
+                  if (shield) for (int i = 0; i < 8; i++)
+                      ball(x + MathUtils.cos(t * .5f + i * .785f) * 1.1f, py + 1, MathUtils.sin(t * .5f + i * .785f) * 1.1f, .18f, CYAN);
+              }
+
+              @Override public void render() {
+                  float dt = Math.min(Gdx.graphics.getDeltaTime(), .05f);
+                  if (dead) deadT += dt; else step(dt);
+                  Color[] target = BIOME[(int) (time / 30) % 4];
+                  for (int i = 0; i < 4; i++) col[i].lerp(target[i], ease(.9f, dt));
+                  fog.color.set(col[0]);
+                  cam.position.set(cam.position.x + (x * .5f - cam.position.x) * ease(8, dt), 5, 7);
+                  cam.direction.set(0, -.375f, -.927f);
+                  cam.up.set(0, .927f, -.375f);
+                  cam.update();
+                  Gdx.gl.glViewport(0, 0, Gdx.graphics.getBackBufferWidth(), Gdx.graphics.getBackBufferHeight());
+                  Gdx.gl.glClearColor(col[0].r, col[0].g, col[0].b, 1);
+                  Gdx.gl.glClear(GL20.GL_COLOR_BUFFER_BIT | GL20.GL_DEPTH_BUFFER_BIT);
+                  java.util.Arrays.fill(used, 0);
+                  batch.begin(cam);
+                  box(0, -.5f, -55, 7.4f, 1, 130, col[1]);
+                  box(0, -.8f, -55, 60, 1, 130, col[2]);
+                  for (int i = 0; i < 20; i++) box(0, .01f, 8 - ((100 - dist % 100 + i * 5) % 100), 7.4f, .02f, .2f, WOOD);
+                  for (int i = 0; i < 20; i++) {
+                      float z = (i * 5 + dist) % 100 - 90, px = i % 2 == 0 ? -5.5f : 5.5f;
+                      box(px, 1, z, .5f, 2, .5f, WOOD);
+                      ball(px, 2.8f, z, 2.6f, col[3]);
+                  }
+                  for (Obj o : objs) object(o);
+                  if (!dead) player(dt);
+                  for (Bit b : bits) {
+                      b.vy -= 18 * dt;
+                      b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt; b.a += 500 * dt;
+                      if (b.y < .15f) { b.y = .15f; b.vy *= -.4f; b.vx *= .8f; b.vz *= .8f; }
+                      draw(BOX, b.x, b.y, b.z, .3f, .3f, .3f, SHIRT, b.a, b.a);
+                  }
+                  batch.end();
+                  String s = "Score " + (int) points + "   Coins " + coins + "\nBest " + best + "   Level " + (1 + (int) (time / 20));
+                  if (magnet > 0) s += "\nMAGNET " + MathUtils.ceil(magnet);
+                  if (dbl > 0) s += "\nDOUBLE " + MathUtils.ceil(dbl);
+                  if (shield) s += "\nSHIELD";
+                  if (dead) s = "GAME OVER\nScore " + (int) points + "\nTap to restart";
+                  ui.begin();
+                  font.draw(ui, s, Gdx.graphics.getWidth() * .05f, Gdx.graphics.getHeight() * .94f);
+                  ui.end();
+              }
+          }
+          EOF
+
+      - name: Build APKs
+        run: |
+          gradle -p game assembleRelease --no-daemon
+          mkdir out
+          cp game/build/outputs/apk/release/*arm64-v8a*.apk out/GOGORunner-gdx-arm64.apk
+          cp game/build/outputs/apk/release/*armeabi-v7a*.apk out/GOGORunner-gdx-arm32.apk
+          ls -lh out
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "libgdx-${{ github.run_number }}-${{ github.run_attempt }}" out/*.apk \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GO! GO! Runner (libGDX) ${{ github.run_number }}" \
+            --notes "arm64: most phones. arm32: old 32-bit phones."
