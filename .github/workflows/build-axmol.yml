@@ -1,0 +1,460 @@
+name: Build GO GO Runner (Axmol)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Axmol
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ffmpeg librsvg2-bin fonts-dejavu-core ninja-build
+          git clone -q --depth 1 --branch release/2.x https://github.com/axmolengine/axmol.git "$RUNNER_TEMP/axmol"
+          cd "$RUNNER_TEMP/axmol"
+          pwsh ./setup.ps1 -p android
+          echo "AX_ROOT=$PWD" >> "$GITHUB_ENV"
+          echo "$PWD/tools/console" >> "$GITHUB_PATH"
+
+      - name: Create project
+        shell: pwsh
+        run: axmol new -p com.aafiq.gogorunner.ax -d . -l cpp --portrait GoGoRunner
+
+      - name: Write game
+        run: |
+          P=GoGoRunner
+          rm -rf $P/Source/* $P/Content/*
+          mkdir -p $P/Content/fonts
+          for f in coin gameover power; do
+            test -f $f.mp3 || { echo "::error::$f.mp3 missing"; exit 1; }
+            L=""; [ $f = coin ] && L="-t 2"
+            ffmpeg -y -loglevel error -i $f.mp3 $L -vn -ac 1 -ar 32000 -b:a 48k $P/Content/$f.mp3
+          done
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf $P/Content/fonts/hud.ttf
+
+          cat > icon.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192">
+          <rect width="192" height="192" rx="36" fill="#ff7a1a"/>
+          <path d="M55 192 L82 120 H110 L137 192Z" fill="#5a3a24"/>
+          <g fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M78 34 C62 22 30 28 30 62 C30 92 66 94 78 80 V63 H62"/>
+          <ellipse cx="124" cy="60" rx="23" ry="30"/>
+          <path d="M168 30 V66 M168 89 V90"/>
+          </g>
+          <circle cx="104" cy="112" r="13" fill="#1d2140"/>
+          <path d="M98 130 L86 152 L64 155 M86 152 L112 164 L104 184 M96 137 L72 134 M96 137 L124 148" fill="none" stroke="#1d2140" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          EOF
+          find $P/proj.android -name 'ic_launcher*.png' | while read i; do rsvg-convert -w 192 -h 192 icon.svg -o "$i"; done
+          find $P/proj.android -name strings.xml -exec sed -i 's|\(name="app_name"[^>]*>\)[^<]*|\1GO! GO! Runner|' {} +
+
+          cat > $P/Source/AppDelegate.h <<'EOF'
+          #pragma once
+          #include "axmol.h"
+          class AppDelegate : public ax::Application {
+          public:
+              bool applicationDidFinishLaunching() override;
+              void applicationDidEnterBackground() override;
+              void applicationWillEnterForeground() override;
+          };
+          EOF
+
+          cat > $P/Source/AppDelegate.cpp <<'EOF'
+          #include "AppDelegate.h"
+          #include "audio/AudioEngine.h"
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdlib>
+          #include <string>
+          #include <vector>
+          using namespace ax;
+
+          static const float LANE = 2.2f;
+          enum { LOG, BRANCH, PIT, ROCK, CART, SPIKES, FIRE, AXE, COIN, MAGNET, SHIELD, DOUBLE };
+          enum { MAIN, PLAY, PAUSE, OVER, SHOP, SETTINGS };
+          struct Obj { int kind; float x, z; };
+          struct Bit { float x, y, vx, vy; };
+
+          static int rnd(int a, int b) { return a + rand() % (b - a + 1); }
+          static float frand() { return rand() / (float)RAND_MAX; }
+          static float ease(float rate, float dt) { return 1 - std::exp(-rate * dt); }
+          static Color4F C(float r, float g, float b, float a = 1) { return Color4F(r, g, b, a); }
+          static Color4F sh(Color4F c, float k) { return C(c.r * k, c.g * k, c.b * k, c.a); }
+          static int load(const char* k, int d = 0) { return UserDefault::getInstance()->getIntegerForKey(k, d); }
+          static void store(const char* k, int v) { UserDefault::getInstance()->setIntegerForKey(k, v); }
+
+          class Game : public Scene {
+          public:
+              CREATE_FUNC(Game);
+              DrawNode* g;
+              Label* text[8];
+              std::vector<Obj> objs;
+              std::vector<Bit> bits;
+              int page = MAIN, lane = 0, safeLane = 0, rows = 0, nextPow = 20, coins = 0;
+              bool shield = false, swiped = false;
+              float px = 0, py = 0, vy = 0, slide = 0, speed = 14, tm = 0, dist = 0, nextRow = 0, points = 0;
+              float magnet = 0, dbl = 0, inv = 0, t = 0, camx = 0, deadT = 0, W = 720, H = 1280;
+              Vec2 start;
+              Color4F sky = C(.5f,.75f,.95f), road = C(.55f,.42f,.28f), land = C(.25f,.5f,.2f), leaf = C(.1f,.45f,.15f);
+              std::string upKey[3] = {"magnet", "shield", "double"};
+
+              bool init() override {
+                  if (!Scene::init()) return false;
+                  W = _director->getVisibleSize().width;
+                  H = _director->getVisibleSize().height;
+                  g = DrawNode::create();
+                  addChild(g);
+                  for (auto& l : text) {
+                      l = Label::createWithTTF(" ", "fonts/hud.ttf", 38);
+                      l->enableOutline(Color4B::BLACK, 3);
+                      l->setAlignment(TextHAlignment::CENTER);
+                      addChild(l, 2);
+                  }
+                  auto touch = EventListenerTouchOneByOne::create();
+                  touch->onTouchBegan = [this](Touch* e, Event*) { start = e->getLocation(); swiped = false; return true; };
+                  touch->onTouchMoved = [this](Touch* e, Event*) { swipe(e->getLocation() - start); };
+                  touch->onTouchEnded = [this](Touch* e, Event*) { if (!swiped) tap(e->getLocation()); };
+                  _eventDispatcher->addEventListenerWithSceneGraphPriority(touch, this);
+                  reset();
+                  scheduleUpdate();
+                  return true;
+              }
+
+              void sfx(const char* f, float vol = 1) { if (load("sfx", 1)) AudioEngine::play2d(f, false, vol); }
+
+              void reset() {
+                  objs.clear(); bits.clear();
+                  lane = safeLane = rows = coins = 0; nextPow = 20; shield = false;
+                  px = py = vy = slide = tm = dist = nextRow = points = magnet = dbl = inv = t = camx = deadT = 0;
+                  speed = 14;
+              }
+
+              void swipe(Vec2 d) {
+                  if (page != PLAY || swiped || d.length() < 50) return;
+                  swiped = true;
+                  if (std::fabs(d.x) > std::fabs(d.y)) lane = std::max(-1, std::min(1, lane + (d.x > 0 ? 1 : -1)));
+                  else if (d.y > 0 && py == 0) { vy = 10; slide = 0; }
+                  else if (d.y < 0) { slide = .7f; vy = std::min(vy, -12.f); }
+              }
+
+              // button i is centred at this height
+              float buttonY(int i) { return H * .58f - i * 120; }
+              bool hit(Vec2 p, int i) { return std::fabs(p.x - W / 2) < 260 && std::fabs(p.y - buttonY(i)) < 50; }
+              void quitRun() { store("wallet", load("wallet") + coins); coins = 0; reset(); page = MAIN; }
+
+              void tap(Vec2 p) {
+                  if (page == PLAY) {
+                      if (p.x > W - 130 && p.y > H - 140) page = PAUSE;
+                  } else if (page == MAIN) {
+                      if (hit(p, 0)) { reset(); page = PLAY; }
+                      else if (hit(p, 1)) page = SHOP;
+                      else if (hit(p, 2)) page = SETTINGS;
+                  } else if (page == PAUSE) {
+                      if (hit(p, 0)) page = PLAY;
+                      else if (hit(p, 1)) quitRun();
+                  } else if (page == OVER) {
+                      if (deadT > .8f && hit(p, 1)) { reset(); page = PLAY; }
+                      else if (deadT > .8f && hit(p, 2)) { reset(); page = MAIN; }
+                  } else if (page == SHOP) {
+                      const int price[] = {100, 250, 500, 900, 1500};
+                      for (int i = 0; i < 3; i++) {
+                          int l = load(upKey[i].c_str());
+                          if (hit(p, i) && l < 5 && load("wallet") >= price[l]) {
+                              store("wallet", load("wallet") - price[l]);
+                              store(upKey[i].c_str(), l + 1);
+                              sfx("power.mp3");
+                          }
+                      }
+                      if (hit(p, 4)) page = MAIN;
+                  } else {
+                      if (hit(p, 0)) store("sfx", !load("sfx", 1));
+                      if (hit(p, 1)) store("low", !load("low"));
+                      if (hit(p, 4)) page = MAIN;
+                  }
+              }
+
+              void add(int kind, int l, float z) { objs.push_back({kind, l * LANE, z}); }
+
+              void row() {
+                  rows++;
+                  int move = tm > 30 ? (rnd(0, 1) ? 1 : -1) : rnd(-1, 1);
+                  safeLane = std::max(-1, std::min(1, safeLane + move));
+                  std::vector<int> other;
+                  for (int l = -1; l <= 1; l++) if (l != safeLane) other.push_back(l);
+                  int first = rnd(0, 1);
+                  int many = frand() < std::min(.2f + tm / 80, .95f) ? 2 : 1;
+                  for (int i = 0; i < many; i++) add(rnd(LOG, AXE), other[(first + i) % 2], -80);
+                  if (rows >= nextPow) { nextPow = rows + rnd(25, 40); add(rnd(MAGNET, DOUBLE), safeLane, -80); }
+                  else if (tm > 20 && frand() < std::min((tm - 20) / 120, .6f)) {
+                      const int easy[] = {LOG, BRANCH, PIT, SPIKES, FIRE};
+                      add(easy[rnd(0, 4)], safeLane, -80);
+                  } else for (int i = 0; i < 4; i++) add(COIN, safeLane, -77 - i * 1.6f);
+              }
+
+              void die() {
+                  page = OVER; deadT = 0;
+                  store("best", std::max(load("best"), (int)points));
+                  store("wallet", load("wallet") + coins);
+                  UserDefault::getInstance()->flush();
+                  sfx("gameover.mp3");
+                  for (int i = 0; i < 14; i++) bits.push_back({px, py + 1, frand() * 8 - 4, frand() * 6 + 3});
+              }
+
+              void step(float dt) {
+                  tm += dt;
+                  speed = std::min(14 + tm * .3f, 40.f);
+                  float s = speed * dt;
+                  int mult = dbl > 0 ? 2 : 1;
+                  dist += s; points += s * mult;
+                  if (dist >= nextRow) {
+                      nextRow += speed * std::max(1.1f - tm * .004f, .75f) * (1 + frand() * .25f);
+                      row();
+                  }
+                  magnet = std::max(magnet - dt, 0.f); dbl = std::max(dbl - dt, 0.f);
+                  slide = std::max(slide - dt, 0.f); inv = std::max(inv - dt, 0.f);
+                  vy -= (vy > 0 ? 28 : 36) * dt;
+                  py = std::max(py + vy * dt, 0.f);
+                  if (py == 0) vy = 0;
+                  px += (lane * LANE - px) * ease(13, dt);
+                  camx += (px * .5f - camx) * ease(8, dt);
+                  t += dt * speed * .8f;
+                  float height = slide > 0 ? .7f : 1.8f;
+                  for (int i = (int)objs.size() - 1; i >= 0; i--) {
+                      Obj& o = objs[i];
+                      o.z += s;
+                      if (o.kind == COIN && magnet > 0 && o.z > -12) { o.x += (px - o.x) * ease(14, dt); o.z -= o.z * ease(14, dt); }
+                      float lo = 0, hi = 2.6f, depth = .7f;
+                      bool item = o.kind >= COIN;
+                      if (o.kind == LOG || o.kind == FIRE) hi = .8f;
+                      if (o.kind == SPIKES) hi = .7f;
+                      if (o.kind == BRANCH) lo = 1.2f;
+                      if (o.kind == AXE) lo = .8f;
+                      if (o.kind == PIT) { lo = -1; hi = .15f; depth = 2.2f; }
+                      if (o.kind == ROCK) depth = 1.4f;
+                      if (o.kind == CART) depth = 4;
+                      if (item) { lo = .3f; hi = 1.5f; }
+                      bool got = std::fabs(o.z) < depth / 2 + .2f + s / 2 && std::fabs(o.x - px) < 1 && py < hi && py + height > lo;
+                      if (got && item) {
+                          if (o.kind == COIN) { coins++; points += 10 * mult; sfx("coin.mp3"); }
+                          else {
+                              sfx("power.mp3");
+                              if (o.kind == MAGNET) magnet = 6 + 2 * load("magnet");
+                              else if (o.kind == SHIELD) shield = true;
+                              else dbl = 8 + 2 * load("double");
+                          }
+                      } else if (got && inv <= 0) {
+                          if (shield) { shield = false; inv = 1.2f + .6f * load("shield"); }
+                          else { die(); return; }
+                      }
+                      if ((got && item) || o.z > 4) objs.erase(objs.begin() + i);
+                  }
+              }
+
+              // world to screen: d is the distance from the camera
+              Vec2 P(float x, float y, float d) { float k = 700 / d; return Vec2(W / 2 + (x - camx) * k, H * .72f + (y - 5) * k); }
+              Color4F fog(Color4F c, float d) {
+                  float f = std::max(0.f, std::min((d - 30) / 60, 1.f));
+                  return C(c.r + (sky.r - c.r) * f, c.g + (sky.g - c.g) * f, c.b + (sky.b - c.b) * f, c.a);
+              }
+              void quad(Vec2 a, Vec2 b, Vec2 c, Vec2 d, Color4F col) { Vec2 v[] = {a, b, c, d}; g->drawSolidPoly(v, 4, col); }
+              // front face plus top face, which gives the 3D look
+              void box(float x, float y, float d, float w, float h, float len, Color4F c) {
+                  float near = d - len / 2, far = d + len / 2;
+                  if (near < 2) return;
+                  float l = x - w / 2, r = x + w / 2, b = y - h / 2, u = y + h / 2;
+                  if (u < 5) quad(P(l, u, near), P(r, u, near), P(r, u, far), P(l, u, far), fog(c, d));
+                  quad(P(l, b, near), P(r, b, near), P(r, u, near), P(l, u, near), fog(sh(c, .75f), d));
+              }
+              void ball(float x, float y, float d, float r, Color4F c) {
+                  if (d < 2) return;
+                  int seg = load("low") ? 10 : 20;
+                  g->drawSolidCircle(P(x, y, d), r * 700 / d, 0, seg, fog(sh(c, .75f), d));
+                  g->drawSolidCircle(P(x - r * .15f, y + r * .15f, d), r * 550 / d, 0, seg, fog(c, d));
+              }
+
+              void object(const Obj& o) {
+                  float x = o.x, d = 7 - o.z;
+                  Color4F wood = C(.45f,.25f,.1f), dark = C(.08f,.08f,.08f), steel = C(.75f,.75f,.8f), fire = C(1,.45f,0);
+                  switch (o.kind) {
+                      case LOG: box(x, .4f, d, 2, .8f, .8f, wood); break;
+                      case BRANCH: box(x-1, 1.2f, d, .15f, 2.4f, .2f, wood); box(x+1, 1.2f, d, .15f, 2.4f, .2f, wood); box(x, 1.75f, d, 2, 1.1f, .5f, leaf); break;
+                      case PIT: box(x, .02f, d, 2.1f, .04f, 2.2f, dark); break;
+                      case ROCK: ball(x, .9f, d, 1, steel); break;
+                      case CART: box(x, 1.3f, d, 1.8f, 1.8f, 4, wood); ball(x-.6f, .4f, d-2, .4f, dark); ball(x+.6f, .4f, d-2, .4f, dark); break;
+                      case SPIKES: for (int k = -1; k <= 1; k++) g->drawTriangle(P(x+.55f*k-.25f, 0, d), P(x+.55f*k+.25f, 0, d), P(x+.55f*k, .7f, d), fog(steel, d)); break;
+                      case FIRE: for (int k = -1; k <= 1; k++) g->drawTriangle(P(x+.6f*k-.4f, 0, d), P(x+.6f*k+.4f, 0, d), P(x+.6f*k, .9f + .2f * std::sin(t+k), d), fog(fire, d)); break;
+                      case AXE: box(x, 2.2f, d, .12f, 2, .12f, wood); box(x, 1.2f, d, 1.4f, .9f, .2f, steel); break;
+                      case COIN: ball(x, .9f, d, .35f, C(1,.8f,.05f)); break;
+                      case MAGNET: ball(x, 1, d, .5f, C(.7f,.2f,.9f)); break;
+                      case SHIELD: ball(x, 1, d, .5f, C(.1f,.7f,1)); break;
+                      default: ball(x, 1, d, .5f, C(.1f,.8f,.3f));
+                  }
+              }
+
+              void runner() {
+                  bool duck = slide > 0;
+                  float low = duck ? .55f : 0, sw = std::sin(t) * (py > 0 ? .05f : .25f);
+                  Color4F skin = C(.95f,.75f,.55f), shirt = C(.85f,.2f,.15f), pants = C(.15f,.15f,.25f);
+                  g->drawSolidCircle(P(px, 0, 7), 55, 0, 16, 1, .3f, C(0,0,0,.3f));
+                  for (int k = -1; k <= 1; k += 2) {
+                      if (duck) box(px + .2f*k, .2f, 6.6f, .22f, .22f, .8f, pants);
+                      else box(px + .2f*k, py + .4f + std::max(sw*k, 0.f), 7, .22f, .72f, .2f, pants);
+                      box(px + .46f*k, py + 1.05f - low - sw*k*.6f, 7, .18f, .65f, .18f, skin);
+                  }
+                  box(px, py + 1.05f - low, 7, .72f, .72f, .3f, shirt);
+                  box(px, py + 1.1f - low, 6.8f, .45f, .45f, .1f, C(.2f,.25f,.6f));
+                  ball(px, py + 1.68f - low, 7, .29f, C(.18f,.1f,.06f));
+                  if (shield) g->drawCircle(P(px, py + 1, 7), 130, 0, 32, false, C(.2f,.9f,1));
+              }
+
+              void line(int i, const std::string& s, float x, float y) {
+                  text[i]->setString(s);
+                  text[i]->setPosition(x, y);
+                  text[i]->setVisible(true);
+              }
+              void button(int slot, int i, const std::string& s) {
+                  float y = buttonY(i);
+                  g->drawSolidRect(Vec2(W/2 - 260, y - 50), Vec2(W/2 + 260, y + 50), C(0,0,0,.65f));
+                  line(slot, s, W / 2, y);
+              }
+
+              void hud() {
+                  for (auto l : text) l->setVisible(false);
+                  std::string best = std::to_string(load("best")), bank = std::to_string(load("wallet"));
+                  if (page == PLAY) {
+                      std::string s = "Score " + std::to_string((int)points) + "   Coins " + std::to_string(coins);
+                      if (magnet > 0) s += "\nMAGNET " + std::to_string((int)std::ceil(magnet));
+                      if (dbl > 0) s += "\nDOUBLE " + std::to_string((int)std::ceil(dbl));
+                      line(0, s, W * .4f, H - 100);
+                      line(1, "II", W - 70, H - 80);
+                  } else if (page == MAIN) {
+                      line(0, "GO! GO! Runner\nBest " + best + "   Bank " + bank, W/2, H * .75f);
+                      button(1, 0, "PLAY"); button(2, 1, "SHOP"); button(3, 2, "SETTINGS");
+                  } else if (page == PAUSE) {
+                      line(0, "PAUSED", W/2, H * .75f);
+                      button(1, 0, "RESUME"); button(2, 1, "MAIN MENU");
+                  } else if (page == OVER) {
+                      line(0, "GAME OVER\nScore " + std::to_string((int)points) + "\nBest " + best, W/2, H * .75f);
+                      button(1, 1, "RUN AGAIN"); button(2, 2, "MAIN MENU");
+                  } else if (page == SHOP) {
+                      line(0, "SHOP\nCoins " + bank, W/2, H * .75f);
+                      const int price[] = {100, 250, 500, 900, 1500};
+                      const char* name[] = {"MAGNET", "SHIELD", "DOUBLE"};
+                      for (int i = 0; i < 3; i++) {
+                          int l = load(upKey[i].c_str());
+                          button(i + 1, i, std::string(name[i]) + " Lv" + std::to_string(l) + (l < 5 ? "  [" + std::to_string(price[l]) + "]" : "  MAX"));
+                      }
+                      button(5, 4, "BACK");
+                  } else {
+                      line(0, "SETTINGS", W/2, H * .75f);
+                      button(1, 0, load("sfx", 1) ? "SFX: ON" : "SFX: OFF");
+                      button(2, 1, load("low") ? "GRAPHICS: LOW" : "GRAPHICS: HIGH");
+                      button(3, 4, "BACK");
+                  }
+              }
+
+              void update(float dt) override {
+                  dt = std::min(dt, .05f);
+                  if (page == PLAY) step(dt);
+                  if (page == OVER) deadT += dt;
+                  static const Color4F biome[4][4] = {
+                      {{.5f,.75f,.95f,1}, {.55f,.42f,.28f,1}, {.25f,.5f,.2f,1}, {.1f,.45f,.15f,1}},
+                      {{.95f,.65f,.4f,1}, {.7f,.45f,.25f,1}, {.85f,.7f,.4f,1}, {.6f,.4f,.1f,1}},
+                      {{.8f,.85f,.9f,1}, {.7f,.75f,.8f,1}, {.95f,.96f,1,1}, {.6f,.7f,.75f,1}},
+                      {{.05f,.07f,.18f,1}, {.25f,.22f,.3f,1}, {.08f,.15f,.12f,1}, {.05f,.2f,.2f,1}}};
+                  const Color4F* b = biome[(int)(tm / 30) % 4];
+                  Color4F* cur[] = {&sky, &road, &land, &leaf};
+                  float k = ease(.9f, dt);
+                  for (int i = 0; i < 4; i++) {
+                      cur[i]->r += (b[i].r - cur[i]->r) * k;
+                      cur[i]->g += (b[i].g - cur[i]->g) * k;
+                      cur[i]->b += (b[i].b - cur[i]->b) * k;
+                  }
+                  g->clear();
+                  float horizon = H * .72f;
+                  g->drawSolidRect(Vec2(0, 0), Vec2(W, H), sky);
+                  g->drawSolidRect(Vec2(0, 0), Vec2(W, horizon - 30), land);
+                  quad(P(-3.7f, 0, 3), P(3.7f, 0, 3), P(3.7f, 0, 90), P(-3.7f, 0, 90), road);
+                  for (int i = 19; i >= 0; i--) {
+                      float d = 100 - std::fmod(dist + i * 5, 100.f) - 3;
+                      if (d > 3) quad(P(-3.7f, 0, d), P(3.7f, 0, d), P(3.7f, 0, d + .3f), P(-3.7f, 0, d + .3f), fog(sh(road, .7f), d));
+                  }
+                  // far to near so that closer things cover farther ones
+                  std::vector<Obj> draw = objs;
+                  for (int i = 0; i < (load("low") ? 8 : 16); i++) {
+                      float z = std::fmod(dist + i * (load("low") ? 12 : 6), 96.f) - 90;
+                      draw.push_back({-1, i % 2 ? 5.5f : -5.5f, z});
+                  }
+                  std::sort(draw.begin(), draw.end(), [](const Obj& a, const Obj& c) { return a.z < c.z; });
+                  bool drawn = false;
+                  for (auto& o : draw) {
+                      if (!drawn && o.z > 0 && page != OVER) { runner(); drawn = true; }
+                      if (o.kind < 0) { box(o.x, 1, 7 - o.z, .5f, 2, .4f, C(.45f,.25f,.1f)); ball(o.x, 2.8f, 7 - o.z, 1.3f, leaf); }
+                      else object(o);
+                  }
+                  if (!drawn && page != OVER) runner();
+                  for (auto& p : bits) {
+                      p.vy -= 18 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+                      if (p.y < .2f) { p.y = .2f; p.vy *= -.4f; p.vx *= .8f; }
+                      box(p.x, p.y, 7, .3f, .3f, .2f, C(.85f,.2f,.15f));
+                  }
+                  hud();
+              }
+          };
+
+          bool AppDelegate::applicationDidFinishLaunching() {
+              auto director = Director::getInstance();
+              auto view = director->getGLView();
+              if (!view) { view = GLViewImpl::create("GO! GO! Runner"); director->setGLView(view); }
+              view->setDesignResolutionSize(720, 1280, ResolutionPolicy::FIXED_WIDTH);
+              director->setAnimationInterval(1.0f / 60);
+              director->runWithScene(Game::create());
+              return true;
+          }
+          void AppDelegate::applicationDidEnterBackground() {
+              Director::getInstance()->stopAnimation();
+              AudioEngine::pauseAll();
+          }
+          void AppDelegate::applicationWillEnterForeground() {
+              Director::getInstance()->startAnimation();
+              AudioEngine::resumeAll();
+          }
+          EOF
+
+      - name: Build APKs
+        run: |
+          mkdir out
+          keytool -genkeypair -keystore key.jks -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug"
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -n1)
+          for arch in arm64 armv7; do
+            find GoGoRunner -name '*.apk' -delete
+            (cd GoGoRunner && pwsh -c "axmol build -p android -a $arch"; )
+            apk=$(find GoGoRunner -name '*.apk' | grep -i release | head -n1)
+            [ -n "$apk" ] || apk=$(find GoGoRunner -name '*.apk' | head -n1)
+            test -n "$apk"
+            zip -q -d "$apk" 'META-INF/*' || true
+            "$BT/zipalign" -f -p 4 "$apk" aligned.apk
+            "$BT/apksigner" sign --ks key.jks --ks-pass pass:android --out out/GOGORunner-axmol-$arch.apk aligned.apk
+          done
+          rm -f out/*.idsig
+          ls -lh out
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "axmol-${{ github.run_number }}-${{ github.run_attempt }}" out/*.apk \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GO! GO! Runner (Axmol) ${{ github.run_number }}" \
+            --notes "arm64: most phones. armv7: old 32-bit phones."
