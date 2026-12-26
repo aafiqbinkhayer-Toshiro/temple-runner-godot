@@ -68,7 +68,9 @@ jobs:
           renderer/rendering_method="gl_compatibility"
           renderer/rendering_method.mobile="gl_compatibility"
           textures/vram_compression/import_etc2_astc=true
-          scaling_3d/scale=0.85
+          scaling_3d/scale=0.75
+          shading/overrides/force_vertex_shading=true
+          anti_aliasing/quality/msaa_3d=0
           EOF
 
           cat > game/main.tscn <<'EOF'
@@ -135,6 +137,8 @@ jobs:
           var crash: AudioStream
           var shake := 0.0
           var cache := {}
+          var pool := {}
+          var squash := 0.0
           var coin_player: AudioStreamPlayer
           var sfx := {}
           var blob: MeshInstance3D
@@ -266,10 +270,16 @@ jobs:
               a.volume_db = volume
               a.play()
 
+          func fade(mat: StandardMaterial3D, to: Color, weight: float):
+              mat.albedo_color = mat.albedo_color.lerp(to, weight)
+
+          func ease_to(rate: float, delta: float) -> float:
+              return 1.0 - exp(-rate * delta)
+
           func ragdoll():
               model.visible = false
               bubble.visible = false
-              for i in 14:
+              for i in 8:
                   var body := RigidBody3D.new()
                   body.position = player.position + Vector3(randf_range(-0.3, 0.3), randf_range(0.4, 1.7), 0.5)
                   var col := CollisionShape3D.new()
@@ -287,6 +297,8 @@ jobs:
               var m := MeshInstance3D.new()
               var mat := StandardMaterial3D.new()
               mat.albedo_color = color
+              mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_VERTEX
+              mat.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
               if color.a < 1.0:
                   mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
               mesh.material = mat
@@ -307,6 +319,8 @@ jobs:
               var mesh := SphereMesh.new()
               mesh.radius = r
               mesh.height = r * 2.0
+              mesh.radial_segments = 10
+              mesh.rings = 5
               return shape(parent, mesh, pos, color)
 
           func tube(parent: Node, r: float, length: float, pos: Vector3, color: Color) -> MeshInstance3D:
@@ -314,6 +328,8 @@ jobs:
               mesh.top_radius = r
               mesh.bottom_radius = r
               mesh.height = length
+              mesh.radial_segments = 10
+              mesh.rings = 1
               return shape(parent, mesh, pos, color)
 
           func limb(pos: Vector3, length: float, color: Color) -> Node3D:
@@ -324,6 +340,12 @@ jobs:
               return pivot
 
           func add_object(kind: String, l: int, z: float):
+              if pool.has(kind) and not pool[kind].is_empty():
+                  var old: Dictionary = pool[kind].pop_back()
+                  old.node.position = Vector3(l * LANE, 0, z)
+                  old.node.visible = true
+                  objects.append(old)
+                  return
               var n := Node3D.new()
               n.position = Vector3(l * LANE, 0, z)
               add_child(n)
@@ -345,6 +367,8 @@ jobs:
                       cone.top_radius = 0.0
                       cone.bottom_radius = 0.22
                       cone.height = 0.7
+                      cone.radial_segments = 8
+                      cone.rings = 1
                       shape(n, cone, Vector3(x, 0.35, 0), Color(0.75, 0.75, 0.8))
                   top = 0.7
               elif kind == "fire":
@@ -440,33 +464,36 @@ jobs:
               if py == 0.0:
                   vy = 0.0
               var height: float = 0.7 if slide > 0.0 else 1.8
-              player.position.x = lerpf(player.position.x, lane * LANE, minf(delta * 14.0, 1.0))
+              player.position.x = lerpf(player.position.x, lane * LANE, ease_to(13.0, delta))
               player.position.y = py
-              cam.position.x = player.position.x * 0.5
-              model.rotation.z = lerpf(model.rotation.z, (player.position.x - lane * LANE) * 0.18, minf(delta * 12.0, 1.0))
+              cam.position.x = lerpf(cam.position.x, player.position.x * 0.5, ease_to(8.0, delta))
+              model.rotation.z = lerpf(model.rotation.z, (player.position.x - lane * LANE) * 0.18, ease_to(10.0, delta))
               bubble.visible = shield
               blob.position.x = player.position.x
               if air and py == 0.0:
                   play(sfx["land"], 1.0, -10.0)
+                  squash = 0.2
               air = py > 0.0
-              var now: int = int(elapsed / 30.0) % 4
-              if now != biome:
-                  biome = now
-                  var skies: Array = [Color(0.5, 0.75, 0.95), Color(0.95, 0.65, 0.4), Color(0.8, 0.85, 0.9), Color(0.05, 0.07, 0.18)]
-                  sky.background_color = skies[biome]
-                  sky.fog_light_color = skies[biome]
-                  ground_mat.albedo_color = [Color(0.55, 0.42, 0.28), Color(0.7, 0.45, 0.25), Color(0.7, 0.75, 0.8), Color(0.25, 0.22, 0.3)][biome]
-                  land_mat.albedo_color = [Color(0.25, 0.5, 0.2), Color(0.85, 0.7, 0.4), Color(0.95, 0.96, 1.0), Color(0.08, 0.15, 0.12)][biome]
-                  leaf_mat.albedo_color = [Color(0.1, 0.45, 0.15), Color(0.6, 0.4, 0.1), Color(0.85, 0.9, 0.95), Color(0.05, 0.2, 0.2)][biome]
+              biome = int(elapsed / 30.0) % 4
+              var blend: float = 1.0 - exp(-delta * 0.9)
+              var sky_to: Color = [Color(0.5, 0.75, 0.95), Color(0.95, 0.65, 0.4), Color(0.8, 0.85, 0.9), Color(0.05, 0.07, 0.18)][biome]
+              sky.background_color = sky.background_color.lerp(sky_to, blend)
+              sky.fog_light_color = sky.background_color
+              fade(ground_mat, [Color(0.55, 0.42, 0.28), Color(0.7, 0.45, 0.25), Color(0.7, 0.75, 0.8), Color(0.25, 0.22, 0.3)][biome], blend)
+              fade(land_mat, [Color(0.25, 0.5, 0.2), Color(0.85, 0.7, 0.4), Color(0.95, 0.96, 1.0), Color(0.08, 0.15, 0.12)][biome], blend)
+              fade(leaf_mat, [Color(0.1, 0.45, 0.15), Color(0.6, 0.4, 0.1), Color(0.85, 0.9, 0.95), Color(0.05, 0.2, 0.2)][biome], blend)
               t += delta * speed * 0.8
               var swing: float = sin(t) * 0.9
               var angles: Array = [swing, -swing, -swing, swing]
               if py > 0.0:
                   angles = [1.1, -0.4, 2.4, 2.4]
               for i in 4:
-                  limbs[i].rotation.x = angles[i]
-              model.rotation.x = lerpf(model.rotation.x, 1.35 if slide > 0.0 else 0.0, minf(delta * 18.0, 1.0))
-              model.position.y = 0.3 if slide > 0.0 else absf(cos(t)) * 0.08
+                  limbs[i].rotation.x = lerpf(limbs[i].rotation.x, angles[i], ease_to(22.0, delta))
+              model.rotation.x = lerpf(model.rotation.x, 1.35 if slide > 0.0 else 0.0, ease_to(14.0, delta))
+              var bob: float = 0.3 if slide > 0.0 else absf(cos(t)) * 0.08
+              model.position.y = lerpf(model.position.y, bob, ease_to(18.0, delta))
+              squash = lerpf(squash, 0.0, ease_to(12.0, delta))
+              model.scale = Vector3(1.0 + squash * 0.6, 1.0 - squash, 1.0 + squash * 0.6)
               for s in scenery:
                   s.position.z += step
                   if s.position.z > 10.0:
@@ -505,7 +532,10 @@ jobs:
                           if kind != "coin":
                               play(sfx["power"], 1.0)
                       objects.remove_at(idx)
-                      n.queue_free()
+                      n.visible = false
+                      if not pool.has(kind):
+                          pool[kind] = []
+                      pool[kind].append(o)
               var text := "Score: %d\nCoins: %d\nBest: %d\nLevel: %d" % [int(points), coins, best, 1 + int(elapsed / 20.0)]
               if magnet > 0.0:
                   text += "\nMAGNET %d" % ceili(magnet)
@@ -567,8 +597,8 @@ jobs:
           gradle_build/use_gradle_build=false
           architectures/armeabi-v7a=true
           architectures/arm64-v8a=true
-          version/code=6
-          version/name="6.0"
+          version/code=7
+          version/name="7.0"
           package/unique_name="com.aafiq.lanerunner"
           package/name="GO! GO! Runner"
           package/signed=true
