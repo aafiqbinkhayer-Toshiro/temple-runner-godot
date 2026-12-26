@@ -21,7 +21,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q ffmpeg librsvg2-bin
+          sudo apt-get install -y -q ffmpeg librsvg2-bin fonts-dejavu-core
           gh release download --repo defold/defold --pattern bob.jar --dir "$RUNNER_TEMP"
 
       - name: Generate project
@@ -41,7 +41,7 @@ jobs:
                   return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
               open(path,'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', n, n, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
           png('game/main/square.png', 8, lambda x,y: 255)
-          png('game/main/circle.png', 64, lambda x,y: int(max(0, min(1, 31.5 - math.hypot(x-31.5, y-31.5))) * 255))
+          png('game/main/circle.png', 256, lambda x,y: int(max(0, min(1, 127 - math.hypot(x-127.5, y-127.5))) * 255))
           def noise(name, secs, smooth, vol):
               rate, low, out = 11025, 0.0, []
               n = int(rate * secs)
@@ -90,6 +90,10 @@ jobs:
           [display]
           width = 720
           height = 1280
+          high_dpi = 1
+          [graphics]
+          default_texture_min_filter = linear
+          default_texture_mag_filter = linear
           [sprite]
           max_count = 1024
           [collection]
@@ -113,16 +117,27 @@ jobs:
           EOF
           echo 'components { id: "sprite" component: "/main/box.sprite" }' > box.go
           echo 'prototype: "/main/box.go"' > box.factory
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf hud.ttf
+          cat > hud.font <<'EOF'
+          font: "/main/hud.ttf"
+          material: "/builtins/fonts/font.material"
+          size: 40
+          antialias: 1
+          outline_alpha: 1.0
+          outline_width: 3.0
+          EOF
           cat > hud.label <<'EOF'
           size { x: 700.0 y: 200.0 }
           text: " "
-          font: "/builtins/fonts/default.font"
+          line_break: false
+          outline { x: 0.0 y: 0.0 z: 0.0 w: 1.0 }
+          font: "/main/hud.font"
           material: "/builtins/fonts/label.material"
           EOF
           cat > game.go <<'EOF'
           components { id: "script" component: "/main/game.script" }
           components { id: "boxes" component: "/main/box.factory" }
-          components { id: "label" component: "/main/hud.label" position { x: 360.0 y: 1190.0 z: 0.95 } scale { x: 2.0 y: 2.0 z: 1.0 } }
+          components { id: "label" component: "/main/hud.label" position { x: 360.0 y: 1130.0 z: 0.95 } }
           EOF
           for s in coin.ogg gameover.ogg power.ogg jump.wav slide.wav dash.wav wind.wav; do
             n=${s%.*}; loop=0; gain=0.9
