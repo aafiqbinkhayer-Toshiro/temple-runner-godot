@@ -258,11 +258,12 @@ jobs:
                   w.loop_end = total
               return w
 
-          func play(stream: AudioStream, pitch: float):
+          func play(stream: AudioStream, pitch: float, volume: float = 0.0):
               var a: AudioStreamPlayer = players[voice]
               voice = (voice + 1) % players.size()
               a.stream = stream
               a.pitch_scale = pitch
+              a.volume_db = volume
               a.play()
 
           func ragdoll():
@@ -446,7 +447,7 @@ jobs:
               bubble.visible = shield
               blob.position.x = player.position.x
               if air and py == 0.0:
-                  play(sfx["land"], 1.0)
+                  play(sfx["land"], 1.0, -10.0)
               air = py > 0.0
               var now: int = int(elapsed / 30.0) % 4
               if now != biome:
@@ -541,14 +542,14 @@ jobs:
                   swiped = true
                   if absf(d.x) > absf(d.y):
                       lane = clampi(lane + (1 if d.x > 0 else -1), -1, 1)
-                      play(sfx["dash"], randf_range(0.9, 1.1))
+                      play(sfx["dash"], randf_range(0.9, 1.1), -14.0)
                   elif d.y < 0 and py == 0.0:
                       vy = 10.0
-                      play(sfx["jump"], 1.0)
+                      play(sfx["jump"], 1.0, -12.0)
                       slide = 0.0
                   elif d.y > 0:
                       slide = 0.7
-                      play(sfx["slide"], 1.0)
+                      play(sfx["slide"], 1.0, -12.0)
                       vy = minf(vy, -12.0)
           EOF
 
@@ -566,8 +567,8 @@ jobs:
           gradle_build/use_gradle_build=false
           architectures/armeabi-v7a=true
           architectures/arm64-v8a=true
-          version/code=5
-          version/name="5.0"
+          version/code=6
+          version/name="6.0"
           package/unique_name="com.aafiq.lanerunner"
           package/name="GO! GO! Runner"
           package/signed=true
