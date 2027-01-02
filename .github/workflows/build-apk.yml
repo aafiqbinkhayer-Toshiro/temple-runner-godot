@@ -151,6 +151,8 @@ jobs:
           var turns := 0
           var yaw := 0.0
           var camx := 0.0
+          var target_x := 0.0
+          var tilt_f := 0.0
           const PLACES := ["JUNGLE PATH", "DESERT RUINS", "SNOW PASS", "MOON TEMPLE"]
           var cache := {}
           var pool := {}
@@ -405,7 +407,7 @@ jobs:
                   set_opt("seen", 1)
                   title.text = "HOW TO PLAY"
                   var info := Label.new()
-                  info.text = "TILT phone: change lane\nSwipe UP: jump\nSwipe DOWN: slide\nArrow wall ahead: swipe that way\nto TURN, or you crash\n\nM = coin magnet\nS = shield\nX2 = double score\n\nTilt off? Swipe left/right\nto change lane."
+                  info.text = "TILT phone: move left/right\nSwipe UP: jump\nSwipe DOWN: slide\nArrow wall ahead: swipe that way\nto TURN, or you crash\n\nM = coin magnet\nS = shield\nX2 = double score\n\nTilt off? Swipe left/right\nto change lane."
                   info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
                   info.add_theme_font_size_override("font_size", 34)
                   info.add_theme_constant_override("outline_size", 10)
@@ -415,11 +417,16 @@ jobs:
               else:
                   title.text = "SETTINGS"
                   menu_button("TILT: " + ["OFF", "ON", "INVERTED"][get_opt("tilt", 1)], cycle_tilt)
+                  menu_button("SENSITIVITY: " + ["LOW", "MEDIUM", "HIGH"][get_opt("sens", 1)], cycle_sens)
                   menu_button("GRAPHICS: " + ["LOW", "MEDIUM", "HIGH"][gfx], next_gfx)
                   menu_button("SFX: " + ["OFF", "ON"][get_opt("sfx", 1)], toggle.bind("sfx"))
                   menu_button("AMBIENT: " + ["OFF", "ON"][get_opt("music", 1)], toggle.bind("music"))
                   menu_button("BACK", show_menu.bind("main"))
               panel.show()
+
+          func cycle_sens():
+              set_opt("sens", (get_opt("sens", 1) + 1) % 3)
+              show_menu("settings")
 
           func cycle_tilt():
               set_opt("tilt", (get_opt("tilt", 1) + 1) % 3)
@@ -474,22 +481,18 @@ jobs:
               turn_at = travelled + randf_range(180.0, 300.0)
               play(sfx["dash"], 0.8, -8.0)
 
-          # Temple Run style: tilt the phone to change lane
-          func tilt_steer():
+          # Temple Run style: position follows the tilt angle continuously
+          func tilt_steer(delta: float):
               var mode := get_opt("tilt", 1)
               if mode == 0:
+                  target_x = lane * LANE
                   return
-              var x: float = Input.get_accelerometer().x * (1.0 if mode == 1 else -1.0)
-              var want := lane
-              if x > 2.2:
-                  want = 1
-              elif x < -2.2:
-                  want = -1
-              elif absf(x) < 1.2:
-                  want = 0
-              if want != lane:
-                  lane = want
-                  play(sfx["dash"], randf_range(0.9, 1.1), -16.0)
+              var raw: float = Input.get_accelerometer().x * (1.0 if mode == 1 else -1.0)
+              tilt_f = lerpf(tilt_f, raw, ease_to(18.0, delta))
+              var full: float = [4.0, 3.0, 2.0][get_opt("sens", 1)]
+              var amount: float = clampf((absf(tilt_f) - 0.2) / (full - 0.2), 0.0, 1.0)
+              target_x = signf(tilt_f) * amount * LANE
+              lane = roundi(target_x / LANE)
 
           func fade(mat: StandardMaterial3D, to: Color, weight: float):
               mat.albedo_color = mat.albedo_color.lerp(to, weight)
@@ -677,7 +680,7 @@ jobs:
               var mult: int = 2 if double > 0.0 else 1
               travelled += step
               points += step * mult
-              tilt_steer()
+              tilt_steer(delta)
               if turn_node == null and travelled >= turn_at:
                   spawn_turn()
               if turn_node != null:
@@ -700,13 +703,13 @@ jobs:
               if py == 0.0:
                   vy = 0.0
               var height: float = 0.7 if slide > 0.0 else 1.8
-              player.position.x = lerpf(player.position.x, lane * LANE, ease_to(13.0, delta))
+              player.position.x = lerpf(player.position.x, target_x, ease_to(15.0, delta))
               player.position.y = py
               camx = lerpf(camx, player.position.x * 0.5, ease_to(8.0, delta))
               yaw = lerpf(yaw, 0.0, ease_to(5.0, delta))
               cam.position = Vector3(camx * cos(yaw) + sin(yaw) * 7.0, 5.0, cos(yaw) * 7.0 - camx * sin(yaw))
               cam.rotation.y = yaw
-              model.rotation.z = lerpf(model.rotation.z, (player.position.x - lane * LANE) * 0.18, ease_to(10.0, delta))
+              model.rotation.z = lerpf(model.rotation.z, (player.position.x - target_x) * 0.22, ease_to(10.0, delta))
               bubble.visible = shield
               blob.position.x = player.position.x
               if air and py == 0.0:
@@ -747,7 +750,7 @@ jobs:
                       n.rotation.y = sin(t * 0.4) * 0.8
                   if kind == "coin" and magnet > 0.0 and n.position.z > -12.0:
                       n.position = n.position.move_toward(Vector3(player.position.x, py, 0), delta * 45.0)
-                  var hit: bool = absf(n.position.z) < o.depth / 2.0 + 0.2 + step / 2.0 and absf(n.position.x - player.position.x) < 1.0 and py < o.top and py + height > o.low
+                  var hit: bool = absf(n.position.z) < o.depth / 2.0 + 0.2 + step / 2.0 and absf(n.position.x - player.position.x) < (1.0 if item else 1.15) and py < o.top and py + height > o.low
                   if hit and not item and safe_time <= 0.0:
                       if shield:
                           shield = false
@@ -845,8 +848,8 @@ jobs:
           gradle_build/use_gradle_build=false
           architectures/armeabi-v7a=false
           architectures/arm64-v8a=true
-          version/code=10
-          version/name="10.0"
+          version/code=11
+          version/name="11.0"
           package/unique_name="com.aafiq.lanerunner"
           package/name="GO! GO! Runner"
           package/signed=true
