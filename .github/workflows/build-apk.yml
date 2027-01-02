@@ -144,6 +144,14 @@ jobs:
           var menu_open := false
           var panel: VBoxContainer
           var banked := false
+          var turn_node: Node3D
+          var turn_dir := 1
+          var turn_at := 200.0
+          var turn_ok := false
+          var turns := 0
+          var yaw := 0.0
+          var camx := 0.0
+          const PLACES := ["JUNGLE PATH", "DESERT RUINS", "SNOW PASS", "MOON TEMPLE"]
           var cache := {}
           var pool := {}
           var squash := 0.0
@@ -281,7 +289,7 @@ jobs:
               if skip_menu:
                   skip_menu = false
               else:
-                  show_menu("main")
+                  show_menu("main" if get_opt("seen", 0) == 1 else "help")
 
           # smoothing goes from f0 to f1: low = deep, high = airy
           func make_noise(length: float, f0: float, f1: float, ambient: int) -> AudioStreamWAV:
@@ -375,6 +383,7 @@ jobs:
                   menu_button("PLAY", resume)
                   menu_button("SHOP", show_menu.bind("shop"))
                   menu_button("SETTINGS", show_menu.bind("settings"))
+                  menu_button("HOW TO PLAY", show_menu.bind("help"))
                   menu_button("EXIT", func(): get_tree().quit())
               elif page == "pause":
                   title.text = "PAUSED"
@@ -392,13 +401,29 @@ jobs:
                       var cost := "MAX" if level >= 5 else str([100, 250, 500, 900, 1500][level])
                       menu_button("%s Lv%d  [%s]" % [key.to_upper(), level, cost], buy.bind(key))
                   menu_button("BACK", show_menu.bind("main"))
+              elif page == "help":
+                  set_opt("seen", 1)
+                  title.text = "HOW TO PLAY"
+                  var info := Label.new()
+                  info.text = "TILT phone: change lane\nSwipe UP: jump\nSwipe DOWN: slide\nArrow wall ahead: swipe that way\nto TURN, or you crash\n\nM = coin magnet\nS = shield\nX2 = double score\n\nTilt off? Swipe left/right\nto change lane."
+                  info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+                  info.add_theme_font_size_override("font_size", 34)
+                  info.add_theme_constant_override("outline_size", 10)
+                  info.add_theme_color_override("font_outline_color", Color.BLACK)
+                  panel.add_child(info)
+                  menu_button("GOT IT", show_menu.bind("main"))
               else:
                   title.text = "SETTINGS"
+                  menu_button("TILT: " + ["OFF", "ON", "INVERTED"][get_opt("tilt", 1)], cycle_tilt)
                   menu_button("GRAPHICS: " + ["LOW", "MEDIUM", "HIGH"][gfx], next_gfx)
                   menu_button("SFX: " + ["OFF", "ON"][get_opt("sfx", 1)], toggle.bind("sfx"))
                   menu_button("AMBIENT: " + ["OFF", "ON"][get_opt("music", 1)], toggle.bind("music"))
                   menu_button("BACK", show_menu.bind("main"))
               panel.show()
+
+          func cycle_tilt():
+              set_opt("tilt", (get_opt("tilt", 1) + 1) % 3)
+              show_menu("settings")
 
           func resume():
               menu_open = false
@@ -415,6 +440,56 @@ jobs:
           func next_gfx():
               set_opt("gfx", (gfx + 1) % 3)
               restart(false)
+
+          func spawn_turn():
+              turn_dir = 1 if randf() < 0.5 else -1
+              turn_ok = false
+              turn_node = Node3D.new()
+              turn_node.position = Vector3(0, 0, -75)
+              add_child(turn_node)
+              box(turn_node, Vector3(9.0, 3.0, 1.0), Vector3(0, 1.5, -4.0), Color(0.5, 0.45, 0.4))
+              box(turn_node, Vector3(24.0, 0.1, 7.0), Vector3(turn_dir * 15.0, 0.02, 0), Color(0.6, 0.5, 0.3))
+              var arrow := Label3D.new()
+              arrow.text = "<<<" if turn_dir < 0 else ">>>"
+              arrow.font_size = 220
+              arrow.outline_size = 40
+              arrow.modulate = Color(1.0, 0.85, 0.1)
+              arrow.position = Vector3(0, 2.2, -3.4)
+              turn_node.add_child(arrow)
+              next_row = travelled + 100.0
+
+          func do_turn():
+              turn_node.queue_free()
+              turn_node = null
+              for o in objects:
+                  o.node.visible = false
+                  if not pool.has(o.kind):
+                      pool[o.kind] = []
+                  pool[o.kind].append(o)
+              objects.clear()
+              turns += 1
+              yaw = turn_dir * PI / 2.0
+              lane = 0
+              next_row = travelled + 30.0
+              turn_at = travelled + randf_range(180.0, 300.0)
+              play(sfx["dash"], 0.8, -8.0)
+
+          # Temple Run style: tilt the phone to change lane
+          func tilt_steer():
+              var mode := get_opt("tilt", 1)
+              if mode == 0:
+                  return
+              var x: float = Input.get_accelerometer().x * (1.0 if mode == 1 else -1.0)
+              var want := lane
+              if x > 2.2:
+                  want = 1
+              elif x < -2.2:
+                  want = -1
+              elif absf(x) < 1.2:
+                  want = 0
+              if want != lane:
+                  lane = want
+                  play(sfx["dash"], randf_range(0.9, 1.1), -16.0)
 
           func fade(mat: StandardMaterial3D, to: Color, weight: float):
               mat.albedo_color = mat.albedo_color.lerp(to, weight)
@@ -602,6 +677,17 @@ jobs:
               var mult: int = 2 if double > 0.0 else 1
               travelled += step
               points += step * mult
+              tilt_steer()
+              if turn_node == null and travelled >= turn_at:
+                  spawn_turn()
+              if turn_node != null:
+                  turn_node.position.z += step
+                  if turn_node.position.z >= -0.5:
+                      if turn_ok:
+                          do_turn()
+                      else:
+                          game_over()
+                          return
               if travelled >= next_row:
                   next_row += speed * maxf(1.1 - elapsed * 0.004, 0.75) * randf_range(1.0, 1.25)
                   spawn_row()
@@ -616,7 +702,10 @@ jobs:
               var height: float = 0.7 if slide > 0.0 else 1.8
               player.position.x = lerpf(player.position.x, lane * LANE, ease_to(13.0, delta))
               player.position.y = py
-              cam.position.x = lerpf(cam.position.x, player.position.x * 0.5, ease_to(8.0, delta))
+              camx = lerpf(camx, player.position.x * 0.5, ease_to(8.0, delta))
+              yaw = lerpf(yaw, 0.0, ease_to(5.0, delta))
+              cam.position = Vector3(camx * cos(yaw) + sin(yaw) * 7.0, 5.0, cos(yaw) * 7.0 - camx * sin(yaw))
+              cam.rotation.y = yaw
               model.rotation.z = lerpf(model.rotation.z, (player.position.x - lane * LANE) * 0.18, ease_to(10.0, delta))
               bubble.visible = shield
               blob.position.x = player.position.x
@@ -624,7 +713,7 @@ jobs:
                   play(sfx["land"], 1.0, -10.0)
                   squash = 0.2
               air = py > 0.0
-              biome = int(elapsed / 30.0) % 4
+              biome = turns % 4
               var blend: float = 1.0 - exp(-delta * 0.9)
               var sky_to: Color = [Color(0.5, 0.75, 0.95), Color(0.95, 0.65, 0.4), Color(0.8, 0.85, 0.9), Color(0.05, 0.07, 0.18)][biome]
               sky.background_color = sky.background_color.lerp(sky_to, blend)
@@ -686,7 +775,10 @@ jobs:
                       if not pool.has(kind):
                           pool[kind] = []
                       pool[kind].append(o)
-              var text := "Score: %d\nCoins: %d\nBest: %d\nLevel: %d" % [int(points), coins, best, 1 + int(elapsed / 20.0)]
+              var text := "Score: %d\nCoins: %d\nBest: %d\nLevel: %d" % [int(points), coins, best, turns + 1]
+              text += "\n" + PLACES[biome]
+              if turn_node != null and turn_node.position.z > -35.0:
+                  text += "\n\n" + ("TURN READY!" if turn_ok else ("<<< SWIPE LEFT" if turn_dir < 0 else "SWIPE RIGHT >>>"))
               if magnet > 0.0:
                   text += "\nMAGNET %d" % ceili(magnet)
               if double > 0.0:
@@ -722,8 +814,13 @@ jobs:
                       return
                   swiped = true
                   if absf(d.x) > absf(d.y):
-                      lane = clampi(lane + (1 if d.x > 0 else -1), -1, 1)
-                      play(sfx["dash"], randf_range(0.9, 1.1), -14.0)
+                      var side := 1 if d.x > 0 else -1
+                      if turn_node != null and turn_node.position.z > -22.0 and side == turn_dir:
+                          turn_ok = true
+                          play(sfx["dash"], 1.3, -10.0)
+                      elif get_opt("tilt", 1) == 0:
+                          lane = clampi(lane + side, -1, 1)
+                          play(sfx["dash"], randf_range(0.9, 1.1), -14.0)
                   elif d.y < 0 and py == 0.0:
                       vy = 10.0
                       play(sfx["jump"], 1.0, -12.0)
@@ -748,8 +845,8 @@ jobs:
           gradle_build/use_gradle_build=false
           architectures/armeabi-v7a=false
           architectures/arm64-v8a=true
-          version/code=9
-          version/name="9.0"
+          version/code=10
+          version/name="10.0"
           package/unique_name="com.aafiq.lanerunner"
           package/name="GO! GO! Runner"
           package/signed=true
